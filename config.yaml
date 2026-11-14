@@ -1,0 +1,165 @@
+# richy configuration. Every key is optional; omitted keys use the defaults shown.
+# Unknown keys are rejected so typos don't go unnoticed.
+
+log_level: INFO
+
+paths:
+  data_dir: data            # relative to this file
+  assets_dir: assets        # sfx/ (whoosh) and fonts/ (extra .ttf/.otf for subtitles)
+
+ingest:
+  max_height: 1080
+  prefer_h264: true         # H.264 is much cheaper to decode on CPU than VP9/AV1
+  retries: 10
+  fragment_retries: 10
+  concurrent_fragments: 4
+  rate_limit: null          # e.g. "5M"
+  cookies_from_browser: null  # e.g. "firefox" for your own members-only / age-restricted access
+  cookies_file: null
+
+transcribe:
+  model: base               # full-video pass, only used to find moments (fast)
+  device: cpu
+  compute_type: int8
+  cpu_threads: 0            # 0 = auto
+  model_dir: null           # null = Hugging Face cache (%USERPROFILE%\.cache\huggingface)
+  clip_model: small         # captions: each clip re-transcribed with this (null = use `model`'s text)
+  language: null            # e.g. "en"; null = detect on first chunk, then lock
+  beam_size: 1              # 1 is ~1.5x faster than 5; near-identical text when batched
+  batched: true             # decode several speech segments at once (much faster on CPU)
+  batch_size: 8
+  vad_filter: true
+  condition_on_previous_text: true
+  carry_prompt: true
+  chunk_minutes: 10
+  boundary_search_seconds: 15
+  chunk_padding_seconds: 1.0
+  keep_audio: false
+
+detect:
+  top_n: 15                 # overridden by --top
+  pre_seconds: 25           # clip start = peak - pre_seconds
+  post_seconds: 10          # clip end   = peak + post_seconds
+  min_score: 2.0            # 0-10; weaker moments are dropped even if fewer than top_n remain
+  weights:                  # renormalized over the signals that are available
+    llm: 0.6
+    energy: 0.25
+    chat: 0.15              # only used if data/raw/<id>.chat.json exists
+  energy_baseline_seconds: 60
+  energy_spike_z: 2.0
+  chat_baseline_seconds: 120
+  chat_smooth_seconds: 5
+  chat_spike_z: 2.0
+  llm:
+    enabled: true
+    model: openai/gpt-oss-120b
+    api_key_env: GROQ_API_KEY
+    reasoning_effort: low   # only sent to gpt-oss models
+    structured_output: true # strict JSON schema; falls back to JSON mode if the model refuses
+    temperature: 0.2
+    window_seconds: 30
+    stride_seconds: 30      # = window_seconds: no overlap (half the tokens of 15)
+    batch_size: 20          # windows per request
+    concurrency: 2          # parallel requests
+    min_words: 6            # quieter windows score 0 without an API call
+    max_retries: 5
+    timeout_seconds: 90
+
+render:
+  width: 1080
+  height: 1920
+  fps: 30
+  layout: stacked           # stacked | crop
+  stacked:
+    fg_region: 0.6667       # footage centered in the top two-thirds
+    fg_zoom: 1.0            # >1 crops the sides so the footage is bigger
+    bg_blur: 12
+    bg_darken: 0.15
+  crop:
+    x_center: 0.5
+  subtitles:
+    enabled: true
+    font: Arial Black       # any installed font, or drop a .ttf into assets/fonts
+    font_size: 96
+    bold: true
+    uppercase: true
+    color: "#FFFFFF"
+    highlight_color: "#FFE600"
+    outline_color: "#000000"
+    outline: 6
+    shadow: 3
+    max_words: 3
+    max_chars: 14
+    y_position: 0.77        # vertical center of the text (fraction of height)
+    pop: true
+  emoji:                    # emoji that pop up above the captions on certain words
+    enabled: true
+    size: 170               # px
+    duration_seconds: 1.3
+    max_per_clip: 4
+    min_gap_seconds: 4      # at most one pop-up every 4 s
+    y_offset: 190           # px above the caption line
+    font: C:/Windows/Fonts/seguiemj.ttf   # color emoji font (Segoe UI Emoji)
+    # Words/phrases -> emoji. Case and punctuation are ignored. To use your own image for a
+    # set, drop assets/emoji/<name>.png (e.g. assets/emoji/laugh.png). Listing `triggers`
+    # here replaces the built-in list, so keep the ones you want.
+    triggers:
+      laugh:   {emoji: "😂", words: [lol, lmao, lmfao, haha, hahaha, funny, hilarious, laughing, joke]}
+      fire:    {emoji: "🔥", words: [fire, insane, lit, sick, goated, cooking, heat]}
+      shock:   {emoji: "😱", words: [no way, oh my god, omg, shocked, scary, scared, terrifying, what the]}
+      skull:   {emoji: "💀", words: [dead, died, dying, skull, rip, killed]}
+      money:   {emoji: "💰", words: [money, cash, dollars, rich, paid, million, bucks]}
+      win:     {emoji: "🏆", words: [win, won, winner, victory, champion, clutch, gg]}
+      love:    {emoji: "❤️", words: [love, heart, cute, adorable]}
+      eyes:    {emoji: "👀", words: [sus, suspicious, look at, watch this, wait what]}
+      hundred: {emoji: "💯", words: [facts, exactly, hundred percent, for real, fr]}
+      clap:    {emoji: "👏", words: [congrats, congratulations, amazing, perfect, applause, respect]}
+      angry:   {emoji: "😡", words: [angry, mad, furious, rage, pissed]}
+      brain:   {emoji: "🧠", words: [genius, smart, big brain, brain]}
+  effects:
+    punch_zoom: 0.12        # 0 disables
+    punch_in_seconds: 0.10
+    punch_hold_seconds: 0.35
+    punch_out_seconds: 0.35
+    intro_zoom: 0.15        # zoom-out transition at the start; 0 disables
+    intro_seconds: 0.30
+    whoosh: true
+    whoosh_file: null       # null = first *whoosh* file in assets/sfx
+    sfx_volume: 0.7
+  crf: 20
+  preset: veryfast
+  audio_bitrate: 192k
+  loudness_lufs: -14
+  true_peak_db: -1.5
+  two_pass_loudnorm: true
+  workers: 2
+
+live:                       # clipper live <url>
+  quality: "1080p60,1080p,720p60,720p,best"   # streamlink: first available wins
+  segment_seconds: 30
+  buffer_minutes: 10        # rolling buffer kept on disk
+  pre_seconds: 25           # clip = [peak - 25 s, peak + 10 s]
+  post_seconds: 10
+  cooldown_seconds: 90      # min time between clips
+  warmup_seconds: 60        # no triggers until baselines have data
+  max_queue: 4              # clips waiting to render; extra triggers are dropped (and logged)
+  beam_size: 2              # whisper beam for live clips (lower = faster)
+  energy:
+    enabled: true
+    baseline_seconds: 60
+    spike_z: 3.0            # 2 s loudness this many std devs above the last minute...
+    min_jump_db: 6.0        # ...and at least this many dB louder
+    min_level_db: -45
+  chat:
+    enabled: true
+    window_seconds: 10      # msgs/s over the last 10 s...
+    baseline_seconds: 180   # ...vs. the 3 minutes before
+    spike_ratio: 3.0        # spike = 3x the usual rate...
+    min_rate: 1.0           # ...and at least 1 msg/s
+    delay_seconds: 4        # chat reacts late: peak = spike time - 4 s
+  retry_initial_seconds: 5  # reconnect backoff: 5, 10, 20, ... up to retry_max
+  retry_max_seconds: 120
+  end_after_offline_minutes: 20   # 0 = keep waiting forever
+  twitch_disable_ads: true
+  streamlink_args: []       # e.g. ["--twitch-low-latency"]
+  status_interval_seconds: 60

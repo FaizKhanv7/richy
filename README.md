@@ -1,0 +1,444 @@
+# richy
+
+Turn long videos and live streams into short vertical (9:16) clips with burned-in animated
+subtitles. Everything runs on CPU.
+
+```powershell
+clipper run "https://www.twitch.tv/videos/123456789" --top 10
+```
+
+This runs ingest → transcribe → detect → render and prints a table of the clips it made. For
+live streams:
+
+```powershell
+clipper live "https://www.twitch.tv/somechannel"
+```
+
+This records the stream and makes a clip whenever chat or the audio spikes.
+
+## Layout
+
+```
+richy/
+  ingest.py      download VODs
+  live.py        record live streams, watch chat + audio, clip spikes as they happen
+  transcribe.py  word-level transcripts (faster-whisper, resumable)
+  detect.py      rank highlight moments (audio energy + Groq LLM + optional chat)
+  render.py      cut, reframe to 9:16, animated subtitles, zoom/whoosh, loudness
+  pipeline.py    wires the stages together
+  dashboard.py   local review UI (FastAPI) + dashboard.html (single page, no build step)
+  config.py      every tunable, in one pydantic model loaded from config.yaml
+  cli.py         typer CLI (`clipper`, also installed as `richy`)
+  utils.py       logging, ffmpeg/ffprobe helpers, atomic JSON writes
+assets/
+  sfx/           whoosh.wav (generated placeholder; replace with your own)
+  fonts/         optional .ttf/.otf files for subtitles
+data/
+  raw/           <id>.mp4, <id>.json (metadata), optional <id>.chat.json
+  transcripts/   <id>.json, <id>_moments.json, <id>.work/ and <id>.detect/ (caches)
+  clips/         <id>_<n>.mp4 (+ <id>_<n>.json sidecars, <id>_clips.json manifest)
+  clips/live/    clips made by `clipper live`
+  live/<session>/  rolling buffer, chat/signal/trigger logs, per-trigger snippets
+  approved/      clips you approved in the dashboard
+  rejected/      clips you rejected (kept, not deleted)
+config.yaml
+```
+
+Each stage reads and writes files in `data/`, keyed by `video_id`, so you can rerun any stage
+on its own. A stage skips work whose output already exists; pass `--force` to redo it.
+
+## Install on Windows 11
+
+### 1. Python 3.11
+
+```powershell
+winget install -e --id Python.Python.3.11
+```
+
+Or use the installer from python.org and tick **"Add python.exe to PATH"**. Open a **new**
+terminal afterwards and check:
+
+```powershell
+py -3.11 --version
+```
+
+### 2. ffmpeg
+
+The easiest option is winget, which installs the gyan.dev build and adds it to PATH:
+
+```powershell
+winget install -e --id Gyan.FFmpeg
+```
+
+Alternatives:
+- **Scoop:** `scoop install ffmpeg`
+- **Chocolatey** (admin shell): `choco install ffmpeg`
+- **Manual:** download `ffmpeg-release-essentials.zip` from https://www.gyan.dev/ffmpeg/builds/,
+  extract it to e.g. `C:\ffmpeg`, then add `C:\ffmpeg\bin` to your user PATH: Start → "Edit
+  environment variables for your account" → `Path` → Edit → New → `C:\ffmpeg\bin` → OK.
+
+**Check that it's on PATH.** Close and reopen your terminal first; PATH changes only reach
+new terminals (in VS Code, restart VS Code itself).
+
+```powershell
+ffmpeg -version
+ffprobe -version
+where.exe ffmpeg
+```
+
+All three should print something. If `where.exe` finds nothing, the `bin` folder isn't on PATH.
+
+### 3. Deno (needed for YouTube)
+
+Current yt-dlp runs a small JavaScript solver to unlock YouTube's formats, and it needs
+[Deno](https://deno.com) for that. Without Deno you'll see a "No supported JavaScript runtime"
+warning and may only get low-resolution formats.
+
+```powershell
+winget install -e --id DenoLand.Deno
+deno --version
+```
+
+If winget says **"Failed in attempting to update the source: winget"**, use one of these
+instead:
+
+```powershell
+scoop install deno                      # if you have Scoop
+irm https://deno.land/install.ps1 | iex # Deno's official installer
+```
+
+To repair winget itself, run `winget source reset --force` in an **administrator** terminal,
+then `winget source update`.
+
+### 4. richy
+
+From the project folder:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -e .
+clipper doctor
+```
+
+If `Activate.ps1` is blocked ("running scripts is disabled on this system"), allow local
+scripts for your user once, then activate again:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+### 5. Groq API key (for highlight detection)
+
+Create a key at https://console.groq.com/keys. Then either set it for the current terminal
+only:
+
+```powershell
+$env:GROQ_API_KEY = "gsk_..."
+```
+
+or save it permanently (takes effect in **new** terminals):
+
+```powershell
+setx GROQ_API_KEY "gsk_..."
+```
+
+The key is read only from the environment, never from `config.yaml`, so it can't end up in a
+commit. To run detection without an LLM (audio energy and chat only), set
+`detect.llm.enabled: false`.
+
+### Check everything
+
+`clipper doctor` checks Python, ffmpeg/ffprobe, Deno, the Python packages, the Groq key, the
+sfx folder and the config. Every line should say `OK`.
+
+The first `transcribe` downloads the whisper `small` model (~460 MB) into
+`%USERPROFILE%\.cache\huggingface`. Set `transcribe.model_dir` to put it somewhere else.
+
+## Usage
+
+```powershell
+clipper ingest "https://www.youtube.com/watch?v=VIDEO_ID"
+clipper ingest "https://www.twitch.tv/videos/123456789"
+clipper transcribe VIDEO_ID          # the id ingest printed, e.g. v123456789 for Twitch
+clipper detect VIDEO_ID --top 15     # rank moments, print them
+clipper render VIDEO_ID --workers 2  # render every moment to data/clips/
+
+clipper run "<url>" --top 10              # all four stages, then a summary table
+clipper run "<url>" --top 10 --dry-run    # stop after detect and print the moments
+
+clipper dashboard                         # review clips in the browser (http://localhost:8765)
+```
+
+`run` skips any stage whose output already exists and is up to date. Detect also checks that
+its settings haven't changed, and render checks each clip's sidecar. So after tweaking
+subtitle colors, `clipper run <url>` re-renders the clips without downloading, transcribing or
+calling the LLM again. `--force` redoes everything.
+
+Global options go before the command: `clipper -v -c path\to\config.yaml transcribe VIDEO_ID`.
+
+### ingest
+
+- Downloads the best video up to `ingest.max_height` (1080) plus the best audio, and merges them
+  with ffmpeg into `data/raw/<video_id>.mp4`. When two formats have the same resolution it
+  prefers H.264/AAC, because H.264 is much cheaper to decode on a CPU than VP9/AV1. Set
+  `prefer_h264: false` to drop that preference.
+- Writes `data/raw/<video_id>.json` with `title`, `channel`, `duration`, `url`, plus
+  resolution, fps, codecs and upload date.
+- If you interrupt a download, rerunning the command resumes the partial download.
+- Private, removed, members-only, age-restricted, geo-blocked and upcoming videos fail with a
+  short explanation instead of a traceback. If you have access with your own account, set
+  `ingest.cookies_from_browser: firefox`. Chrome's cookie store is often locked on Windows
+  while Chrome is open, so Firefox is more reliable. You can also export a `cookies.txt` and
+  set `ingest.cookies_file`.
+- Live streams are rejected for now (live recording is coming).
+
+### transcribe
+
+- Extracts 16 kHz mono wav with ffmpeg, then runs faster-whisper (`int8`, CPU, **batched**,
+  beam 1) with word timestamps. Batched decoding splits the audio into speech segments and
+  decodes 8 at a time, which uses all your cores instead of a few.
+- **Draft + refine (default):** the full video is transcribed with the fast `base` model. That
+  text is only used to *find* moments, and small mistakes don't matter there. At render time,
+  each clip's ~35 s is re-transcribed with `small` at beam 5 (`transcribe.clip_model`), so the
+  captions are as accurate as before. Refined transcripts are cached in
+  `data/transcripts/<id>.clips/`. To transcribe everything with `small` instead (slower), set
+  `model: small` and `clip_model: null`.
+- Long videos are processed in ~10-minute chunks. Each cut is moved to the quietest moment
+  within ±15 s so it doesn't land mid-word. Each chunk also gets 1 s of extra audio on each
+  side for context. A word belongs to the chunk where it starts, so there are no duplicates.
+- **Resumable:** every finished chunk is saved to `data/transcripts/<id>.work/chunk_NNNN.json`.
+  After a crash or Ctrl+C, rerun the same command and finished chunks are skipped. If you change
+  transcription settings in between, the old chunks are thrown away, because mixing chunks
+  made with different settings would give an inconsistent transcript.
+- The language is detected on the first chunk and then kept for the rest. If detection goes
+  wrong (for example a long music intro), set `transcribe.language: en`.
+
+Output `data/transcripts/<video_id>.json`:
+
+```json
+{
+  "video_id": "...", "model": "small", "language": "en", "duration": 3612.4,
+  "segments": [
+    {"start": 1.02, "end": 4.8, "text": "Hey everyone, welcome back",
+     "words": [{"word": "Hey", "start": 1.02, "end": 1.3, "probability": 0.97}, ...]}
+  ],
+  "words": [ ...the same words as one flat list... ]
+}
+```
+
+**Speed** (measured on a Ryzen 7 with 16 threads, for a 35-minute YouTube VOD, download not
+included):
+
+| setup | transcribe | total `clipper run --top 3` |
+|-------|-----------|------------------------------|
+| original (`small`, beam 5, sequential) | ~14 min | ~19 min |
+| `small`, batched, beam 1 | 4.5 min | ~6 min |
+| **default**: `base` draft, batched + `small` refine per clip | 1.7 min | **~3 min** |
+
+On a 10-minute excerpt, transcription speed vs. real time was 2.5× (original), 9× (`small`
+batched beam 1) and 25× (`base` batched beam 1). Rough estimate for a **4-hour stream**:
+~11 min transcription plus ~15 min of LLM scoring (Groq free tier, mostly running in
+parallel), then about 3–4 min to refine and render 15 clips, so **roughly 20 minutes** instead
+of 2 hours or more. On the free tier the LLM's token limit is the bottleneck for long streams;
+a Groq paid tier removes it.
+
+### detect
+
+Each signal becomes a per-second score from 0 to 1:
+
+1. **Audio energy**: RMS loudness per second (dB), compared with a rolling 60 s baseline. A
+   spike is a second that is `energy_spike_z` standard deviations above what's around it. So a
+   loud video doesn't score high everywhere; only sudden jumps (yelling, explosions, laughter)
+   count. The result is cached in `<id>.detect/energy.json`.
+2. **Transcript (LLM)**: back-to-back 30 s windows, sent 20 at a time to Groq
+   (`openai/gpt-oss-120b`, low reasoning effort, strict JSON output). The model scores each
+   window 0–10 for funny / shocking / hype, names the peak second, and gives a one-line reason.
+   Windows with fewer than 6 words are scored 0 without a request. Every result is cached in
+   `<id>.detect/llm_cache.json` after each batch, so reruns and tuning are free, and an
+   interrupted run resumes. A 3-hour VOD is about 360 windows in 18 requests. Windows don't overlap, because each request
+   already contains the neighbouring windows for context, and overlap doubled the token cost.
+   Groq's free tier allows about 8,000 tokens per minute, so on its own this would take
+   roughly 1 minute per 10 minutes of video. Two things hide that: richy paces requests using
+   Groq's rate-limit headers instead of running into errors, and `clipper run` scores each
+   transcript chunk **while the next one is still transcribing** (the LLM part is network-bound,
+   transcription is CPU-bound). By the time detect starts, almost every window is already cached.
+3. **Chat velocity** (optional): if `data/raw/<id>.chat.json` exists, messages per second are
+   smoothed and z-scored the same way. Format:
+   `[{"timestamp": 123.4, "message": "LUL"}, ...]` with timestamps in **seconds from the start
+   of the video**. `{"messages": [...]}` is also accepted. With no chat log this signal is
+   skipped.
+
+The final score is a weighted average (`detect.weights`, renormalized over the signals that
+are available). Peaks are picked from the top down. A candidate whose clip would overlap an
+already-picked clip is merged into it. Each peak becomes a clip from `peak - 25 s` to
+`peak + 10 s` (`pre_seconds` / `post_seconds`). Moments below `min_score` (0–10) are dropped.
+Output goes to `data/transcripts/<id>_moments.json`:
+
+```json
+{"rank": 1, "start": 1612.0, "end": 1647.0, "peak": 1637.0, "score": 7.4,
+ "signals": {"llm": 9.0, "energy": 6.1, "chat": 8.2}, "category": "funny",
+ "reason": "Streamer falls for the same trap twice; audio spike +11.3 dB over baseline; chat 5.2x usual rate",
+ "text": "...transcript of the clip..."}
+```
+
+The per-second curves are saved to `<id>.detect/signals.json` if you want to plot them while
+tuning weights.
+
+### render
+
+For each moment, one ffmpeg pass produces `data/clips/<id>_<n>.mp4`:
+
+1. **Frame-accurate cut**: input seek plus re-encode (libx264, `crf 20`, `veryfast`).
+2. **Reframe to 1080×1920**: `render.layout`:
+   - `stacked` (default): the footage, full width, centered in the top two-thirds, on top of a
+     blurred, darkened, zoomed copy of itself. `fg_zoom > 1` crops the sides to make the
+     footage bigger.
+   - `crop`: a plain 9:16 center crop (`crop.x_center` shifts it).
+   To add a layout, write a function in `render.py` and register it in `LAYOUTS`.
+3. **Subtitles**: an ASS file built from the word timestamps. Up to 3 words at a time, bold
+   uppercase Arial Black, the current word in yellow, a small pop when each group appears,
+   lower-middle of the frame. Burned in with ffmpeg's `ass` filter. Any installed font works,
+   or drop a `.ttf` into `assets/fonts` and set `subtitles.font` to its family name.
+4. **Emoji pop-ups**: when a trigger word is spoken ("lol" → 😂, "insane" → 🔥, "oh my god" →
+   😱, "dead" → 💀, …), an emoji pops up just above the captions with a small overshoot and
+   tilt, bobs for 1.3 s, then shrinks away. There are at most 4 per clip, at least 4 s apart.
+   The words and emoji are in `render.emoji.triggers` in `config.yaml`. The emoji are drawn from
+   Windows' color emoji font (Segoe UI Emoji), or you can use your own image for a set by
+   dropping `assets/emoji/<name>.png` (e.g. `laugh.png`, transparent background). Each
+   animation is generated once into `assets/emoji/.cache/`, so it adds only about a second to
+   each render. Turn it off with `render.emoji.enabled: false`.
+5. **Effects**: a 0.3 s zoom-out transition at the start with the whoosh from `assets/sfx`,
+   and a quick zoom punch (+12 %) at the peak. The bundled `whoosh.wav` is a synthesized
+   placeholder; replace it with your own. Any file with "whoosh" in its name is picked up.
+6. **Loudness**: measure, apply one linear gain to reach -14 LUFS, then a peak limiter at -1.5 dB.
+   Loud moments stay louder than the talking around them. (A plain two-pass `loudnorm` falls
+   back to dynamic compression whenever a linear gain would clip, which flattens exactly the
+   scream or explosion that made the moment worth clipping.)
+
+Clips render in parallel (`render.workers`, default 2; `--workers` overrides it), and each
+ffmpeg gets an equal share of the CPU threads. On a Ryzen 7, a 35 s clip takes roughly
+10–30 s depending on the source resolution. A clip is skipped when its `.mp4` and sidecar
+`.json` match the current moment and render settings.
+
+### live
+
+```powershell
+clipper live "https://www.twitch.tv/somechannel"
+clipper live "https://www.youtube.com/@SomeChannel/live"
+clipper live "https://www.twitch.tv/somechannel" --dry-run   # only log triggers (for tuning)
+clipper live "https://www.twitch.tv/somechannel" --no-chat   # audio spikes only
+```
+
+Leave `clipper dashboard` open in another terminal, and clips show up there (marked LIVE) as
+they're made. Stop with **Ctrl+C**: recording stops right away, clips already queued are
+finished, and a second Ctrl+C aborts. If the stream is offline, richy keeps retrying with
+backoff and ends the session after `end_after_offline_minutes` (default 20).
+
+How it works, and why it keeps up on a CPU:
+
+- **Recording** is `streamlink | ffmpeg` with stream copy (no re-encoding, so almost no CPU),
+  cut into 30-second `.ts` segments in `data/live/<session>/segments/`. Only the last 10
+  minutes are kept. The same ffmpeg also writes a tiny 8 kHz audio feed for the loudness
+  monitor.
+- **Chat**: Twitch over anonymous, read-only IRC (no account or token needed); YouTube through
+  pytchat. For YouTube use the channel's `/live` URL; it is resolved to the current broadcast
+  on every reconnect.
+- **Triggers**: every second, richy compares chat messages/s over the last 10 s with the 3
+  minutes before, and the 2 s loudness with the last minute. A spike past the threshold fires
+  once, on the rising edge. Within the cooldown (90 s) further spikes are logged but not
+  clipped. If chat and audio spike for the same moment, they're merged into one clip that
+  scores higher.
+- **Clipping**: as soon as the buffer holds `[peak - 25 s, peak + 10 s]` (up to one segment
+  later), those segments are copied into `triggers/<n>/source.ts`, which takes no time. One
+  background worker then transcribes only that ~35 s piece (the Whisper model stays loaded, beam
+  size 2) and renders it with the normal render settings. On a Ryzen 7 that's about 5–10 s of
+  transcription plus 10–15 s of rendering, so a clip is ready **~40–60 s after the moment**.
+  The worker handles one clip at a time and never slows down recording or chat. If triggers
+  arrive faster than clips can render, at most `max_queue` wait and the rest are dropped and
+  logged.
+- **Reconnects**: if the stream drops, goes offline or the connection fails, both recorder and
+  chat retry with exponential backoff (5 s → 10 s → … → 2 min). A new recording run starts new
+  segments, and clips never span two runs.
+
+**Tuning thresholds.** Every session writes logs to `data/live/<session>/`:
+
+| file | contents |
+|------|----------|
+| `triggers.jsonl` | every spike: the chat and audio values that caused it, and the outcome (`clip_3`, `cooldown`, `merged_into_clip_2`, `dropped_queue_full`, `ignored_warmup`) |
+| `signals.jsonl` | chat rate/baseline and loudness/baseline/z for **every second** |
+| `chat.jsonl` | every chat message with its session time |
+| `clips.jsonl` | each finished clip with lag and transcribe/render timings |
+
+You can also replay a recording as if it were live, which is great for tuning without waiting
+for a real stream:
+
+```powershell
+clipper live D:\recordings\stream.mp4 --speed 4
+```
+
+If `stream.chat.json` sits next to the video (the same format as `detect` uses), its chat is
+replayed in sync.
+
+### dashboard
+
+```powershell
+clipper dashboard              # opens http://localhost:8765
+clipper dashboard --port 9000 --no-open
+```
+
+**Start work from the page.** Paste a YouTube or Twitch link into the box at the top:
+
+- **Make clips (VOD)** runs `clipper run <link> --top N` in the background.
+- **Go live** runs `clipper live <link>`.
+
+Each job shows its status and latest log line; expand "log" for more (full logs are in
+`data/jobs/`). **Stop** on a live job works like Ctrl+C: recording stops and queued clips
+finish. Click again to force-stop. Stopping a VOD job ends it, and running the same link again
+resumes where it left off. Closing the dashboard stops its jobs the same way.
+
+**Three tabs:**
+
+| tab | folder | buttons |
+|-----|--------|---------|
+| To review | `data/clips/` and `data/clips/live/` | **Approve**, **Reject**, **Regenerate** |
+| Approved | `data/approved/` | **Show in folder**, **Back to review** |
+| Rejected | `data/rejected/` | **Show in folder**, **Back to review** |
+
+Approve and Reject **move** the clip's `.mp4` and `.json` into those folders. Nothing is ever
+deleted, and a message shows where the clip went. **Back to review** puts it back where it
+came from. **Regenerate** re-renders the clip from its original moment using the current
+`config.yaml`, reloaded on every click, so you can tweak subtitle colors or `fg_zoom`, click
+Regenerate and compare. Only one clip regenerates at a time.
+
+The page refreshes every 10 seconds (every 3 while something is running), so clips appear as
+they finish. It listens only on `127.0.0.1` and has no login, so don't expose it to your
+network.
+
+## Configuration
+
+All tunables live in `config.yaml` (see the comments in the file). richy looks for a config
+in this order: `--config PATH`, then `%RICHY_CONFIG%`, then `.\config.yaml`, then built-in
+defaults. Unknown keys are rejected, so a typo fails loudly. A relative `paths.data_dir` is
+resolved from the config file's folder.
+
+## Troubleshooting
+
+- **`'ffmpeg' was not found on PATH`**: see step 2, and open a new terminal.
+- **`Could not load whisper model` / DLL load failed**: install the latest
+  [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- **YouTube "Sign in to confirm you're not a bot" / HTTP 403**: run `pip install -U yt-dlp`.
+  YouTube changes often and yt-dlp updates to keep up.
+- **`Only N moment(s) scored at least detect.min_score`**: the video has few strong moments.
+  Lower `detect.min_score`, or look at `<id>.detect/signals.json` to see what each signal found.
+- **Groq rate limit (429)**: the free tier has per-minute token limits. richy retries with
+  backoff and caches every finished batch, so just rerun. Lowering `detect.llm.concurrency` to
+  1 also helps.
+- **Live: too many / too few clips**: look at `triggers.jsonl` and `signals.jsonl` for that
+  session, then adjust `live.energy.spike_z` / `min_jump_db` or `live.chat.spike_ratio` /
+  `min_rate`. Replay a saved stream with `--speed 4 --dry-run` to try new values quickly.
+- **Live: `Stream not available (offline)`**: the channel isn't live. richy keeps retrying
+  until `end_after_offline_minutes`.
+- **Subtitles in the wrong font**: the font family name in `subtitles.font` must match exactly
+  what Windows shows in Settings → Fonts.

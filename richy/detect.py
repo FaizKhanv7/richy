@@ -1,0 +1,776 @@
+"""Stage 3: find highlight moments.
+
+Inputs:
+    data/raw/<id>.mp4                 audio loudness
+    data/transcripts/<id>.json        transcript for LLM scoring
+    data/raw/<id>.chat.json           optional chat log: [{"timestamp": <seconds from video start>, "message": "..."}]
+Outputs:
+    data/transcripts/<id>_moments.json   ranked clips: start/end/peak/score/reason
+    data/transcripts/<id>.detect/        caches: energy.json, llm_cache.json, signals.json (per-second curves)
+
+How it works. Every signal becomes a per-second curve in [0, 1]:
+  * energy  loudness (dB) per second, z-scored against a rolling baseline, so a spike means
+            "much louder than what's around it", not just "loud video".
+  * llm     30 s transcript windows (sliding, overlapping) scored 0-10 by a Groq LLM for how funny,
+            shocking or hype they are. The model also names the peak second. Each window adds a
+            bump at that peak on top of a lower plateau over the whole window.
+  * chat    messages per second, smoothed and z-scored like energy (only if a chat log exists).
+The combined curve is a weighted average of the available signals (weights renormalized when a
+signal is missing). Peaks are picked greedily from the top; any candidate whose clip window would
+overlap an already-picked clip is merged into it (suppressed). Each peak becomes a clip of
+[peak - pre_seconds, peak + post_seconds].
+"""
+
+from __future__ import annotations
+
+import bisect
+import hashlib
+import json
+import logging
+import math
+import os
+import subprocess
+import tempfile
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from pydantic import BaseModel, ValidationError
+
+from .config import DetectConfig, LLMConfig, Settings
+from .utils import RichyError, make_progress, media_duration, read_json, require_binary, write_json_atomic
+
+log = logging.getLogger("richy.detect")
+
+PROMPT_VERSION = 1
+ENERGY_RATE = 8000  # Hz; plenty for loudness, keeps the pipe small
+SILENCE_DB = -60.0  # floor so digital silence doesn't drag the baseline to -inf
+LLM_PEAK_SIGMA = 4.0  # seconds; width of the bump around the LLM's chosen peak
+LLM_PLATEAU = 0.6  # fraction of a window's score applied to the whole window
+
+
+class DetectError(RichyError):
+    pass
+
+
+@dataclass
+class DetectResult:
+    video_id: str
+    moments_path: Path
+    moments: list[dict[str, Any]]
+    skipped: bool = False
+
+
+@dataclass(frozen=True)
+class _Paths:
+    video: Path
+    meta: Path
+    chat: Path
+    transcript: Path
+    out: Path
+    cache: Path
+
+
+def moments_path(cfg: Settings, video_id: str) -> Path:
+    return cfg.paths.transcripts_dir / f"{video_id}_moments.json"
+
+
+def _paths(cfg: Settings, video_id: str) -> _Paths:
+    raw, tr = cfg.paths.raw_dir, cfg.paths.transcripts_dir
+    return _Paths(
+        video=raw / f"{video_id}.mp4",
+        meta=raw / f"{video_id}.json",
+        chat=raw / f"{video_id}.chat.json",
+        transcript=tr / f"{video_id}.json",
+        out=moments_path(cfg, video_id),
+        cache=tr / f"{video_id}.detect",
+    )
+
+
+# --------------------------------------------------------------------------- helpers
+
+def _rolling_z(x: np.ndarray, window: float, min_std: float) -> tuple[np.ndarray, np.ndarray]:
+    """z-score of each sample against a centered rolling mean/std. Returns (z, mean)."""
+    n = len(x)
+    if n == 0:
+        return x.copy(), x.copy()
+    half = max(1, int(window) // 2)
+    c1 = np.concatenate([[0.0], np.cumsum(x, dtype=np.float64)])
+    c2 = np.concatenate([[0.0], np.cumsum(x.astype(np.float64) ** 2)])
+    idx = np.arange(n)
+    lo, hi = np.clip(idx - half, 0, n), np.clip(idx + half + 1, 0, n)
+    cnt = hi - lo
+    mean = (c1[hi] - c1[lo]) / cnt
+    std = np.sqrt(np.maximum((c2[hi] - c2[lo]) / cnt - mean**2, 0.0))
+    return (x - mean) / np.maximum(std, min_std), mean
+
+
+def _moving_average(x: np.ndarray, width: int) -> np.ndarray:
+    if width <= 1 or len(x) == 0:
+        return x.astype(np.float64)
+    return np.convolve(x, np.ones(width) / width, mode="same")
+
+
+def _moving_max(x: np.ndarray, radius: int) -> np.ndarray:
+    out = x.copy()
+    for k in range(1, radius + 1):
+        out[k:] = np.maximum(out[k:], x[:-k])
+        out[:-k] = np.maximum(out[:-k], x[k:])
+    return out
+
+
+# --------------------------------------------------------------------------- signal 1: audio energy
+
+def _loudness_db(video: Path, duration: float | None, quiet: bool = False) -> np.ndarray:
+    """RMS loudness (dBFS) for each second of the video's audio, streamed from ffmpeg."""
+    exe = require_binary("ffmpeg")
+    cmd = [exe, "-hide_banner", "-nostdin", "-loglevel", "error", "-i", str(video),
+           "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(ENERGY_RATE), "-f", "s16le", "-"]
+    per_second = ENERGY_RATE * 2  # bytes
+    rms: list[np.ndarray] = []
+    buf = b""
+    with tempfile.TemporaryFile() as errfile, (_NullProgress() if quiet else make_progress()) as progress:
+        task = progress.add_task("Measuring audio loudness", total=duration or None)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile)
+        try:
+            assert proc.stdout is not None
+            while chunk := proc.stdout.read(per_second * 60):
+                buf += chunk
+                n = len(buf) // per_second
+                if n:
+                    a = np.frombuffer(buf[: n * per_second], dtype="<i2").astype(np.float32).reshape(n, ENERGY_RATE)
+                    rms.append(np.sqrt(((a / 32768.0) ** 2).mean(axis=1)))
+                    buf = buf[n * per_second:]
+                    progress.advance(task, n)
+            rc = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        if rc != 0:
+            errfile.seek(0)
+            raise DetectError(f"ffmpeg failed reading audio: {errfile.read().decode(errors='replace')[-1500:]}")
+    if len(buf) >= per_second // 4:  # trailing partial second
+        a = np.frombuffer(buf[: len(buf) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
+        rms.append(np.array([np.sqrt((a**2).mean())]))
+    if not rms:
+        raise DetectError(f"No audio found in {video}")
+    values = np.concatenate(rms)
+    return np.maximum(20 * np.log10(np.maximum(values, 1e-6)), SILENCE_DB)
+
+
+def _energy(p: _Paths, duration: float | None, quiet: bool = False) -> np.ndarray:
+    """Per-second loudness in dB, cached in <id>.detect/energy.json (keyed on the video file)."""
+    cache = p.cache / "energy.json"
+    st = p.video.stat()
+    key = {"size": st.st_size, "mtime": int(st.st_mtime), "rate": ENERGY_RATE}
+    if cache.exists():
+        try:
+            data = read_json(cache)
+            if data.get("key") == key:
+                return np.asarray(data["db"], dtype=np.float64)
+        except (OSError, ValueError, KeyError):
+            pass
+    db = _loudness_db(p.video, duration, quiet)
+    write_json_atomic(cache, {"key": key, "db": [round(float(v), 2) for v in db]})
+    return db
+
+
+# --------------------------------------------------------------------------- signal 3: chat
+
+def _load_chat(path: Path, duration: float) -> np.ndarray | None:
+    if not path.exists():
+        return None
+    try:
+        data = read_json(path)
+    except (OSError, ValueError) as e:
+        raise DetectError(f"Could not read chat log {path}: {e}") from None
+    if isinstance(data, dict):
+        data = data.get("messages") or data.get("comments") or []
+    ts: list[float] = []
+    for item in data:
+        try:
+            if isinstance(item, dict):
+                v = item.get("timestamp", item.get("time", item.get("offset")))
+            else:
+                v = item[0]
+            ts.append(float(v))
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+    arr = np.asarray(ts, dtype=np.float64)
+    if arr.size == 0:
+        log.warning("Chat log %s has no usable messages; skipping chat signal.", path.name)
+        return None
+    inside = (arr >= 0) & (arr <= duration + 1)
+    if inside.mean() < 0.5:
+        raise DetectError(
+            f"Most chat timestamps in {path.name} fall outside the video (0-{duration:.0f}s). "
+            "Timestamps must be seconds from the start of the video, not epoch times or milliseconds."
+        )
+    if not inside.all():
+        log.warning("Ignoring %d chat message(s) outside the video's time range.", int((~inside).sum()))
+    return arr[inside]
+
+
+# --------------------------------------------------------------------------- signal 2: LLM
+
+@dataclass
+class _Window:
+    start: float
+    end: float
+    text: str
+    n_words: int
+
+    @property
+    def key(self) -> str:
+        return f"{self.start:.0f}-{self.end:.0f}"
+
+
+class _Score(BaseModel):
+    id: int
+    score: float
+    category: str = "none"
+    peak: float | None = None
+    reason: str = ""
+
+
+_SYSTEM_PROMPT = """You pick moments from long videos and livestreams to cut into short vertical clips (TikTok, YouTube Shorts, Reels).
+
+You get transcript windows of about 30 seconds. For EACH window, rate 0-10 how well it would work as a standalone short clip because it is FUNNY, SHOCKING, or HYPE (excitement, big plays, wins, rage, disbelief).
+
+Calibration:
+0-2 filler, routine talk, reading menus, silence
+3-4 mildly interesting, needs context
+5-6 decent: a clear joke, reaction or notable moment
+7-8 strong: most viewers would react
+9-10 exceptional, very likely to go viral
+Most windows should score below 5. Be strict.
+
+Transcripts are auto-generated and may contain errors. [N] markers give the time in seconds from the start of the video.
+
+For each window return:
+- id: the window id
+- score: integer 0-10
+- category: "funny", "shocking", "hype", or "none"
+- peak: time in seconds (within the window) of the single best instant: the punchline, reaction, or reveal
+- reason: ONE short line (max 15 words) saying concretely what happens
+
+Return JSON only: {"results": [{"id": ..., "score": ..., "category": ..., "peak": ..., "reason": ...}, ...]} with exactly one result per window."""
+
+_RESPONSE_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "window_scores",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "score": {"type": "integer"},
+                            "category": {"type": "string", "enum": ["funny", "shocking", "hype", "none"]},
+                            "peak": {"type": "number"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["id", "score", "category", "peak", "reason"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["results"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def _make_windows(words: list[dict[str, Any]], duration: float, lc: LLMConfig) -> list[_Window]:
+    win, stride = lc.window_seconds, lc.stride_seconds
+    starts = list(np.arange(0.0, max(duration - win, 0.0) + 1e-6, stride))
+    if starts and starts[-1] + win < duration - 1:
+        starts.append(max(duration - win, 0.0))
+    if not starts:
+        starts = [0.0]
+    word_starts = [w["start"] for w in words]
+    windows = []
+    for s in starts:
+        e = min(s + win, duration)
+        lo, hi = bisect.bisect_left(word_starts, s), bisect.bisect_left(word_starts, e)
+        parts: list[str] = []
+        next_marker = -1.0
+        for w in words[lo:hi]:
+            if w["start"] >= next_marker:
+                parts.append(f"[{w['start']:.0f}]")
+                next_marker = w["start"] + 5
+            parts.append(w["word"])
+        windows.append(_Window(round(s, 2), round(e, 2), " ".join(parts), hi - lo))
+    return windows
+
+
+def _cache_key(model: str, window: _Window) -> str:
+    raw = f"{PROMPT_VERSION}|{model}|{window.text}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _parse_reset(value: str | None) -> float:
+    """Groq reset headers look like '7.66ms', '3.6s', '1m26.4s'."""
+    if not value:
+        return 0.0
+    total = 0.0
+    for num, unit in re.findall(r"([\d.]+)(ms|h|m|s)", value):
+        total += float(num) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[unit]
+    return total
+
+
+class _RateLimiter:
+    """Paces requests with Groq's x-ratelimit-* headers so we wait just long enough instead of
+    running into 429s and exponential backoff (the free tier allows ~8k tokens/minute)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.remaining: float | None = None
+        self.reset_at = 0.0
+
+    def wait_for(self, need: int) -> None:
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                if self.remaining is None or now >= self.reset_at or self.remaining >= need:
+                    if self.remaining is not None:
+                        self.remaining -= need  # reserve, so parallel requests don't all go at once
+                    return
+                wait = self.reset_at - now
+            log.debug("Groq token budget low; waiting %.1fs", wait)
+            time.sleep(min(wait + 0.2, 30))
+
+    def update(self, headers: Any) -> None:
+        try:
+            remaining = float(headers.get("x-ratelimit-remaining-tokens"))
+        except (TypeError, ValueError):
+            return
+        with self.lock:
+            self.remaining = remaining
+            self.reset_at = time.monotonic() + _parse_reset(headers.get("x-ratelimit-reset-tokens"))
+
+
+_limiter = _RateLimiter()  # shared: the prefetch thread and detect use the same account budget
+
+
+class _LLMScorer:
+    def __init__(self, lc: LLMConfig, meta: dict[str, Any]) -> None:
+        key = os.environ.get(lc.api_key_env)
+        if not key:
+            raise DetectError(
+                f"Transcript scoring needs a Groq API key in ${lc.api_key_env}. Get one at "
+                f"https://console.groq.com/keys, then in PowerShell: $env:{lc.api_key_env}=\"gsk_...\" "
+                f"(or setx {lc.api_key_env} \"gsk_...\" and open a new terminal). "
+                f"To run without it, set detect.llm.enabled: false in config.yaml."
+            )
+        try:
+            from groq import Groq
+        except ImportError:
+            raise DetectError("The 'groq' package is missing. Run: pip install -e .") from None
+        self.client = Groq(api_key=key, max_retries=lc.max_retries, timeout=lc.timeout_seconds)
+        self.lc = lc
+        self.structured = lc.structured_output
+        self.context = {"title": meta.get("title"), "channel": meta.get("channel")}
+        self._lock = threading.Lock()
+
+    def _request(self, payload: str) -> str:
+        import groq
+
+        kwargs: dict[str, Any] = {
+            "model": self.lc.model,
+            "messages": [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": payload}],
+            "temperature": self.lc.temperature,
+        }
+        if self.lc.reasoning_effort and "gpt-oss" in self.lc.model:
+            kwargs["reasoning_effort"] = self.lc.reasoning_effort
+        # Rough token estimate (prompt chars/3.5 + per-window output + reasoning) for pacing.
+        need = int((len(_SYSTEM_PROMPT) + len(payload)) / 3.5) + 60 * payload.count('"id"') + 300
+
+        def call(response_format: dict[str, Any]) -> Any:
+            _limiter.wait_for(need)
+            raw = self.client.chat.completions.with_raw_response.create(**kwargs, response_format=response_format)
+            _limiter.update(raw.headers)
+            return raw.parse()
+
+        try:
+            if self.structured:
+                try:
+                    resp = call(_RESPONSE_SCHEMA)
+                except groq.BadRequestError as e:
+                    if "json_schema" not in str(e) and "response_format" not in str(e):
+                        raise
+                    log.warning("Model %s rejected strict JSON schema; falling back to JSON mode.", self.lc.model)
+                    with self._lock:
+                        self.structured = False
+                    resp = call({"type": "json_object"})
+            else:
+                resp = call({"type": "json_object"})
+        except groq.AuthenticationError:
+            raise DetectError(f"Groq rejected the API key in ${self.lc.api_key_env}.") from None
+        except groq.RateLimitError as e:
+            raise DetectError(f"Groq rate limit hit after retries ({e}). Progress is cached; rerun later.") from None
+        except groq.NotFoundError:
+            raise DetectError(f"Groq model '{self.lc.model}' not found. Check detect.llm.model.") from None
+        except groq.APIError as e:
+            raise DetectError(f"Groq API error: {e}. Progress is cached; rerun to continue.") from None
+        return resp.choices[0].message.content or ""
+
+    def score(self, batch: list[tuple[int, _Window]]) -> dict[int, _Score]:
+        """Score a batch; retries once for windows the model skipped or garbled."""
+        results: dict[int, _Score] = {}
+        todo = batch
+        for _attempt in range(2):
+            payload = json.dumps({
+                "video": self.context,
+                "windows": [{"id": i, "start": w.start, "end": w.end, "transcript": w.text} for i, w in todo],
+            }, ensure_ascii=False)
+            content = self._request(payload)
+            try:
+                items = json.loads(content).get("results", [])
+            except (ValueError, AttributeError):
+                log.debug("Unparseable LLM response: %s", content[:500])
+                items = []
+            for item in items if isinstance(items, list) else []:
+                try:
+                    s = _Score.model_validate(item)
+                except ValidationError:
+                    continue
+                results[s.id] = s
+            todo = [(i, w) for i, w in todo if i not in results]
+            if not todo:
+                break
+        if todo:
+            log.warning("LLM returned no score for %d window(s); treating them as 0 (not cached).", len(todo))
+        return results
+
+
+class _NullProgress:
+    """Stand-in for a rich Progress when running in the background (rich allows only one
+    live display at a time, and transcription owns it)."""
+
+    def __enter__(self) -> "_NullProgress":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+    def add_task(self, *a: Any, **k: Any) -> int:
+        return 0
+
+    def advance(self, *a: Any, **k: Any) -> None:
+        pass
+
+    def update(self, *a: Any, **k: Any) -> None:
+        pass
+
+
+def _llm_scores(
+    windows: list[_Window], cache_path: Path, lc: LLMConfig, meta: dict[str, Any], quiet: bool = False
+) -> list[dict[str, Any] | None]:
+    """One result dict per window (None = too few words / unscored). Uses and fills the disk cache."""
+    cache: dict[str, Any] = {}
+    if cache_path.exists():
+        try:
+            cache = read_json(cache_path)
+        except (OSError, ValueError):
+            log.warning("LLM cache is corrupt; starting a fresh one.")
+    results: list[dict[str, Any] | None] = [None] * len(windows)
+    todo: list[tuple[int, _Window]] = []
+    for i, w in enumerate(windows):
+        if w.n_words < lc.min_words:
+            continue
+        hit = cache.get(_cache_key(lc.model, w))
+        if hit is not None:
+            results[i] = hit
+        else:
+            todo.append((i, w))
+
+    log.log(logging.DEBUG if quiet else logging.INFO, "Transcript windows: %d total, %d cached, %d to score with %s.",
+             len(windows), sum(r is not None for r in results), len(todo), lc.model)
+    if not todo:
+        return results
+
+    scorer = _LLMScorer(lc, meta)
+    batches = [todo[k:k + lc.batch_size] for k in range(0, len(todo), lc.batch_size)]
+    with (_NullProgress() if quiet else make_progress()) as progress, ThreadPoolExecutor(lc.concurrency) as pool:
+        task = progress.add_task("Scoring transcript with LLM", total=len(todo))
+        futures = {pool.submit(scorer.score, b): b for b in batches}
+        try:
+            for fut in as_completed(futures):
+                batch = futures[fut]
+                scored = fut.result()
+                for i, w in batch:
+                    s = scored.get(i)
+                    if s is None:
+                        continue
+                    peak = s.peak if s.peak is not None and w.start <= s.peak <= w.end else (w.start + w.end) / 2
+                    entry = {
+                        "score": max(0.0, min(10.0, float(s.score))),
+                        "category": s.category if s.category in ("funny", "shocking", "hype") else "none",
+                        "peak": round(peak, 2),
+                        "reason": " ".join(s.reason.split())[:200],
+                    }
+                    results[i] = entry
+                    cache[_cache_key(lc.model, w)] = entry
+                write_json_atomic(cache_path, cache)  # after every batch, so a crash loses at most one batch
+                progress.advance(task, len(batch))
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            write_json_atomic(cache_path, cache)
+            raise
+    return results
+
+
+# --------------------------------------------------------------------------- combine
+
+def _signature(dc: DetectConfig, chat_present: bool, transcript_id: Any) -> dict[str, Any]:
+    d = dc.model_dump(mode="json")
+    d["llm"] = {k: d["llm"][k] for k in ("enabled", "model", "window_seconds", "stride_seconds", "min_words")}
+    d["prompt_version"] = PROMPT_VERSION
+    d["chat_present"] = chat_present
+    d["transcript"] = transcript_id
+    return d
+
+
+def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = None) -> DetectResult:
+    dc = cfg.detect.model_copy(update={"top_n": top}) if top else cfg.detect
+    p = _paths(cfg, video_id)
+    if not p.video.exists():
+        raise DetectError(f"No video at {p.video}. Run `clipper ingest <url>` first.")
+    transcript: dict[str, Any] | None = read_json(p.transcript) if p.transcript.exists() else None
+    if transcript is None and dc.llm.enabled:
+        raise DetectError(f"No transcript at {p.transcript}. Run `clipper transcribe {video_id}` first.")
+    meta = read_json(p.meta) if p.meta.exists() else {}
+
+    sig = _signature(dc, p.chat.exists(), transcript.get("created_at") if transcript else None)
+    if p.out.exists() and not force:
+        try:
+            existing = read_json(p.out)
+            if existing.get("params") == sig:
+                log.info("Moments are up to date: %s (use --force to recompute)", p.out)
+                return DetectResult(video_id, p.out, existing["moments"], skipped=True)
+        except (OSError, ValueError):
+            pass
+
+    duration = media_duration(p.video) or (transcript or {}).get("duration") or meta.get("duration")
+    if not duration:
+        raise DetectError(f"Could not determine the duration of {p.video}")
+    n = int(math.ceil(duration))
+    p.cache.mkdir(parents=True, exist_ok=True)
+
+    # --- energy
+    db = _energy(p, duration)
+    db = np.pad(db, (0, max(0, n - len(db))), constant_values=SILENCE_DB)[:n]
+    e_z, e_mean = _rolling_z(db, dc.energy_baseline_seconds, min_std=1.5)
+    energy = _moving_max(np.clip(e_z / (2 * dc.energy_spike_z), 0, 1), 1)
+    energy_above_db = db - e_mean
+
+    # --- chat
+    chat_sig = chat_ratio = chat_z = None
+    chat_ts = _load_chat(p.chat, duration)
+    if chat_ts is not None:
+        counts = np.bincount(np.minimum(chat_ts.astype(int), n - 1), minlength=n).astype(np.float64)
+        rate = _moving_average(counts, int(dc.chat_smooth_seconds))
+        chat_z, c_mean = _rolling_z(rate, dc.chat_baseline_seconds, min_std=0.2)
+        chat_sig = np.clip(chat_z / (2 * dc.chat_spike_z), 0, 1)
+        chat_ratio = rate / np.maximum(c_mean, 0.05)
+        log.info("Chat log: %d messages (%.2f msg/s average).", len(chat_ts), len(chat_ts) / duration)
+    else:
+        log.info("No chat log at %s; skipping chat signal.", p.chat.name)
+
+    # --- llm
+    llm = np.zeros(n)
+    llm_owner = np.full(n, -1)
+    windows: list[_Window] = []
+    llm_results: list[dict[str, Any] | None] = []
+    if dc.llm.enabled and transcript is not None:
+        windows = _make_windows(transcript.get("words", []), duration, dc.llm)
+        llm_results = _llm_scores(windows, p.cache / "llm_cache.json", dc.llm, meta)
+        t_axis = np.arange(n) + 0.5
+        for i, (w, r) in enumerate(zip(windows, llm_results)):
+            if not r or r["score"] <= 0:
+                continue
+            a, b = int(w.start), min(n, int(math.ceil(w.end)))
+            v = r["score"] / 10
+            bump = v * np.exp(-0.5 * ((t_axis[a:b] - r["peak"]) / LLM_PEAK_SIGMA) ** 2)
+            contrib = np.maximum(LLM_PLATEAU * v, bump)
+            better = contrib > llm[a:b]
+            llm[a:b][better] = contrib[better]
+            llm_owner[a:b][better] = i
+
+    # --- combine
+    curves = {"llm": llm if dc.llm.enabled and transcript is not None else None,
+              "energy": energy, "chat": chat_sig}
+    weights = {k: getattr(dc.weights, k) for k, v in curves.items() if v is not None and getattr(dc.weights, k) > 0}
+    if not weights:
+        raise DetectError("All signal weights are 0 (or their signals are unavailable); nothing to rank by.")
+    total_w = sum(weights.values())
+    combined = sum(weights[k] / total_w * curves[k] for k in weights)
+    smooth = _moving_average(combined, 3)
+    log.info("Signals used: %s", ", ".join(f"{k} ({w / total_w:.2f})" for k, w in weights.items()))
+
+    write_json_atomic(p.cache / "signals.json", {
+        "weights": {k: w / total_w for k, w in weights.items()},
+        **{k: [round(float(x), 3) for x in v] for k, v in curves.items() if v is not None},
+        "combined": [round(float(x), 3) for x in smooth],
+    })
+
+    # --- pick peaks, merging any whose clip windows overlap into the strongest one
+    span = dc.pre_seconds + dc.post_seconds
+    suppressed = np.zeros(n, dtype=bool)
+    peaks: list[int] = []
+    for t in np.argsort(-smooth, kind="stable"):
+        if len(peaks) >= dc.top_n or smooth[t] * 10 < dc.min_score:
+            break
+        if suppressed[t]:
+            continue
+        peaks.append(int(t))
+        suppressed[max(0, int(t - span)): min(n, int(t + span) + 1)] = True
+
+    words = (transcript or {}).get("words", [])
+    word_starts = [w["start"] for w in words]
+    moments = []
+    for rank, t in enumerate(peaks, 1):
+        start, end = t - dc.pre_seconds, t + dc.post_seconds
+        if start < 0:
+            start, end = 0.0, min(duration, end - start)
+        if end > duration:
+            start, end = max(0.0, start - (end - duration)), duration
+        lo, hi = max(0, t - 3), min(n, t + 4)
+
+        owner = int(llm_owner[t])
+        r = llm_results[owner] if owner >= 0 else None
+        spike_db = float(energy_above_db[lo:hi].max())
+        reasons = [r["reason"]] if r and r.get("reason") else []
+        if float(e_z[lo:hi].max()) >= dc.energy_spike_z:
+            reasons.append(f"audio spike +{spike_db:.1f} dB over baseline")
+        if chat_z is not None and float(chat_z[lo:hi].max()) >= dc.chat_spike_z:
+            reasons.append(f"chat {float(chat_ratio[lo:hi].max()):.1f}x usual rate")
+
+        a, b = bisect.bisect_left(word_starts, start), bisect.bisect_left(word_starts, end)
+        moments.append({
+            "rank": rank,
+            "start": round(start, 2),
+            "end": round(end, 2),
+            "peak": float(t),
+            "duration": round(end - start, 2),
+            "score": round(float(smooth[t]) * 10, 2),
+            "signals": {
+                "llm": round(float(llm[t]) * 10, 2) if curves["llm"] is not None else None,
+                "energy": round(float(energy[t]) * 10, 2),
+                "chat": round(float(chat_sig[t]) * 10, 2) if chat_sig is not None else None,
+            },
+            "category": r["category"] if r else "none",
+            "reason": "; ".join(reasons) or "loudness/chat peak",
+            "llm_window": [windows[owner].start, windows[owner].end] if owner >= 0 else None,
+            "audio_above_baseline_db": round(spike_db, 1),
+            "text": " ".join(w["word"] for w in words[a:b]),
+        })
+
+    out = {
+        "video_id": video_id,
+        "title": meta.get("title"),
+        "duration": duration,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "signals_used": list(weights),
+        "params": sig,
+        "moments": moments,
+    }
+    write_json_atomic(p.out, out)
+    log.info("Wrote %s (%d moments)", p.out, len(moments))
+    if len(moments) < dc.top_n:
+        log.warning("Only %d moment(s) scored at least detect.min_score=%.1f (best: %.1f). "
+                    "Lower min_score in config.yaml to include weaker moments.",
+                    len(moments), dc.min_score, float(smooth.max()) * 10 if n else 0.0)
+    return DetectResult(video_id, p.out, moments)
+
+
+# --------------------------------------------------------------------------- pipeline overlap
+
+class Prefetch(threading.Thread):
+    """Runs the cheap/remote parts of detect *while transcription is still running*:
+    measures loudness up front, then scores transcript windows with the LLM as each transcript
+    chunk finishes. Results land in the same caches detect uses, so by the time detect runs
+    almost everything is already done. The LLM step is network-bound and transcription is
+    CPU-bound, so they overlap almost perfectly (and the free Groq tier's ~8k tokens/minute
+    limit stops mattering for anything but very short videos).
+
+    Usage: start() before transcribe(); finish() after it returns (waits for the batch in flight).
+    Failures are logged at debug level only; detect itself reports problems properly.
+    """
+
+    def __init__(self, video_id: str, cfg: Settings) -> None:
+        super().__init__(name="detect-prefetch", daemon=True)
+        self.video_id = video_id
+        self.cfg = cfg
+        self.done = threading.Event()
+        self.windows_scored = 0
+
+    def finish(self, timeout: float | None = 120) -> None:
+        """Signal that transcription is done and wait (Ctrl+C-interruptible on Windows)."""
+        self.done.set()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if self.is_alive():
+            log.info("Waiting for the last LLM scores (Groq rate limit)...")
+        while self.is_alive() and (deadline is None or time.monotonic() < deadline):
+            self.join(0.5)
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as e:  # never break the pipeline; detect will redo whatever is missing
+            log.debug("Prefetch stopped: %s", e, exc_info=True)
+
+    def _run(self) -> None:
+        p = _paths(self.cfg, self.video_id)
+        lc = self.cfg.detect.llm
+        if p.out.exists():
+            return  # detect output exists; detect will decide whether it's up to date
+        p.cache.mkdir(parents=True, exist_ok=True)
+        _energy(p, media_duration(p.video), quiet=True)
+        if not lc.enabled or not os.environ.get(lc.api_key_env):
+            return
+        meta = read_json(p.meta) if p.meta.exists() else {}
+        work = self.cfg.paths.transcripts_dir / f"{self.video_id}.work"
+        scored_upto = 0
+        while True:
+            last_pass = self.done.is_set()
+            plan_path = work / "plan.json"
+            if plan_path.exists():
+                plan = read_json(plan_path)
+                chunks = plan["chunks"]
+                ready = 0  # contiguous finished chunks from the start
+                for c in chunks:
+                    if not (work / f"chunk_{c['index']:04d}.json").exists():
+                        break
+                    ready += 1
+                if ready > scored_upto:
+                    words: list[dict[str, Any]] = []
+                    for c in chunks[:ready]:
+                        data = read_json(work / f"chunk_{c['index']:04d}.json")
+                        words += [w for s in data["segments"] for w in s["words"]]
+                    covered = plan["duration"] if ready == len(chunks) else chunks[ready - 1]["end"]
+                    windows = [w for w in _make_windows(words, plan["duration"], lc) if w.end <= covered + 1e-6]
+                    _llm_scores(windows, p.cache / "llm_cache.json", lc, meta, quiet=True)
+                    self.windows_scored = len(windows)
+                    scored_upto = ready
+                    log.debug("Prefetch: LLM scores cached up to %.0fs (%d windows)", covered, len(windows))
+                if ready == len(chunks):
+                    return
+            if last_pass:
+                return
+            self.done.wait(5)

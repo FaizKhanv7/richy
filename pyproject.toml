@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "richy"
+version = "0.1.0"
+description = "Turn long videos and live streams into short vertical clips with animated subtitles (CPU-only)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "yt-dlp[default]>=2025.11.12",  # [default] pulls yt-dlp-ejs (YouTube JS challenge solver; needs deno)
+    "streamlink>=6.0",
+    "pytchat>=0.5.5",
+    "faster-whisper>=1.0.3",
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "groq>=0.30",
+    "pydantic>=2.5",
+    "pyyaml>=6.0",
+    "rich>=13.7",
+    "typer>=0.12",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+clipper = "richy.cli:app"
+richy = "richy.cli:app"
+
+[tool.setuptools]
+packages = ["richy"]
+
+[tool.setuptools.package-data]
+richy = ["*.html"]
