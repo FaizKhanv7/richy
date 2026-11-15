@@ -15,8 +15,8 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
-from .config import Settings, load_config
-from .utils import RichyError, console, setup_logging
+from .config import STYLES, Settings, load_config, with_style
+from .utils import RichyError, console, get_env, setup_logging
 
 app = typer.Typer(
     name="clipper",
@@ -52,8 +52,12 @@ def main(
     ctx.obj = cfg
 
 
-def _cfg(ctx: typer.Context) -> Settings:
-    return ctx.obj
+def _cfg(ctx: typer.Context, style: str | None = None) -> Settings:
+    return _guard(lambda: with_style(ctx.obj, style))
+
+
+StyleOpt = Annotated[Optional[str], typer.Option(
+    "--style", "-s", help=f"Output style: {' | '.join(STYLES)} (default: render.style in config.yaml)")]
 
 
 @app.command()
@@ -138,11 +142,13 @@ def render(
     video_id: Annotated[str, typer.Argument(help="Id from data/raw/<video_id>.mp4")],
     workers: Annotated[Optional[int], typer.Option("--workers", "-w", min=1, help="Clips in parallel")] = None,
     force: Annotated[bool, typer.Option("--force", "-f", help="Re-render clips that are up to date")] = False,
+    style: StyleOpt = None,
 ) -> None:
     """Render every moment to data/clips/<video_id>_<n>.mp4."""
     from .render import render as do_render
 
-    clips = _guard(lambda: do_render(video_id, _cfg(ctx), force=force, workers=workers))
+    cfg = _cfg(ctx, style)
+    clips = _guard(lambda: do_render(video_id, cfg, force=force, workers=workers))
     console.print(_clips_table(clips))
     if any(c.status == "failed" for c in clips):
         raise typer.Exit(1)
@@ -155,11 +161,13 @@ def run(
     top: Annotated[Optional[int], typer.Option("--top", "-n", min=1, help="How many moments/clips")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Stop after detection and print the moments")] = False,
     force: Annotated[bool, typer.Option("--force", "-f", help="Redo every stage")] = False,
+    style: StyleOpt = None,
 ) -> None:
     """ingest -> transcribe -> detect -> render, skipping stages that are already done."""
     from .pipeline import run as do_run
 
-    res = _guard(lambda: do_run(url, _cfg(ctx), force=force, top=top, dry_run=dry_run))
+    cfg = _cfg(ctx, style)
+    res = _guard(lambda: do_run(url, cfg, force=force, top=top, dry_run=dry_run))
     console.print()
     if dry_run:
         console.print(_moments_table(res.moments))
@@ -174,6 +182,23 @@ def run(
 
 
 @app.command()
+def clip(
+    ctx: typer.Context,
+    source: Annotated[str, typer.Argument(help="VOD URL, or a video id already in data/raw/")],
+    start: Annotated[str, typer.Argument(help="Start time: 1:23:45, 83:45 or seconds")],
+    end: Annotated[str, typer.Argument(help="End time: 1:24:20, 84:20 or seconds")],
+    title: Annotated[Optional[str], typer.Option("--title", "-t", help="Optional title shown in the dashboard")] = None,
+    style: StyleOpt = None,
+) -> None:
+    """Clip an exact time range (downloads only that part if needed), with captions."""
+    from .manual import make_clip
+
+    cfg = _cfg(ctx, style)
+    res = _guard(lambda: make_clip(source, start, end, cfg, title=title))
+    console.print(f"[green]OK[/] {res.path}")
+
+
+@app.command()
 def live(
     ctx: typer.Context,
     url: Annotated[str, typer.Argument(help="Twitch channel / YouTube live URL (or a local file to replay)")],
@@ -181,11 +206,65 @@ def live(
     no_chat: Annotated[bool, typer.Option("--no-chat", help="Ignore chat; trigger on audio only")] = False,
     speed: Annotated[float, typer.Option("--speed", min=0.25, max=16,
                                          help="Replay speed for a local file (tuning thresholds)")] = 1.0,
+    style: StyleOpt = None,
 ) -> None:
     """Record a live stream and clip chat/audio spikes as they happen -> data/clips/live/."""
     from .live import run_live
 
-    _guard(lambda: run_live(url, _cfg(ctx), speed=speed, dry_run=dry_run, use_chat=not no_chat))
+    cfg = _cfg(ctx, style)
+    _guard(lambda: run_live(url, cfg, speed=speed, dry_run=dry_run, use_chat=not no_chat))
+
+
+@app.command()
+def gameplay(ctx: typer.Context) -> None:
+    """Download the background gameplay videos (render.gameplay.urls) now instead of on first use."""
+    from .styles import download_gameplay, gameplay_sources
+
+    cfg = _cfg(ctx)
+    sources = gameplay_sources(cfg)
+    if not sources:
+        console.print(f"No gameplay yet: add YouTube links under render.gameplay.urls in config.yaml, "
+                      f"or drop video files into {cfg.paths.gameplay_dir}")
+        raise typer.Exit(1)
+    for src in sources:
+        path = src if isinstance(src, Path) else _guard(lambda: download_gameplay(cfg, src))
+        console.print(f"[green]OK[/] {path}")
+
+
+@app.command()
+def facecam(
+    ctx: typer.Context,
+    video_id: Annotated[str, typer.Argument(help="Id from data/raw/<video_id>.mp4")],
+    at: Annotated[str, typer.Argument(help="Where to look: 1:23:45, 83:45 or seconds")],
+    seconds: Annotated[float, typer.Option("--seconds", help="Length of the stretch analysed")] = 30.0,
+) -> None:
+    """Check facecam detection: prints the webcam box and saves a preview image with it drawn on."""
+    from .manual import parse_time
+    from .render import _even
+    from .styles import find_facecam, preview_facecam
+    from .utils import ffprobe
+
+    cfg = _cfg(ctx)
+    video = cfg.paths.raw_dir / f"{video_id}.mp4"
+    if not video.exists():
+        console.print(f"[bold red]Error:[/] no video at {video}")
+        raise typer.Exit(1)
+    t = _guard(lambda: parse_time(at))
+    vs = next((s for s in _guard(lambda: ffprobe(video)).get("streams", []) if s.get("codec_type") == "video"), {})
+    w, h = int(vs.get("width") or 1920), int(vs.get("height") or 1080)
+    rc = cfg.render
+    aspect = rc.width / _even(rc.height * rc.facecam.split)
+    res = _guard(lambda: find_facecam(video, t, seconds, rc.facecam, w, h, aspect))
+    out = cfg.paths.clips_dir / ".work" / f"facecam_{video_id}_{int(t)}.png"
+    _guard(lambda: preview_facecam(video, t + seconds / 2, res, w, h, out))
+    if res.crop:
+        r = res.cam or res.crop
+        frac = [round(r.x / w, 3), round(r.y / h, 3), round(r.w / w, 3), round(r.h / h, 3)]
+        console.print(f"[green]Facecam found[/] ({res.reason}). Top panel crop: {[int(v) for v in res.crop.as_list()]} px")
+        console.print(f"To pin it, put this in config.yaml under render.facecam:  region: {frac}")
+    else:
+        console.print(f"[yellow]No facecam[/]: {res.reason}")
+    console.print(f"Preview: {out}  (green = top panel, yellow = cam overlay, red = face)")
 
 
 @app.command()
@@ -237,8 +316,15 @@ def doctor(ctx: typer.Context) -> None:
 
     key_env = cfg.detect.llm.api_key_env
     if cfg.detect.llm.enabled:
-        row(bool(os.environ.get(key_env)), key_env,
-            "set" if os.environ.get(key_env) else "not set; needed by `detect` (see README)")
+        row(bool(get_env(key_env)), key_env,
+            "set" if get_env(key_env) else "not set; needed by `detect` (see README)")
+    if cfg.captions.provider == "elevenlabs":
+        el_env = cfg.captions.elevenlabs.api_key_env
+        has = bool(get_env(el_env))
+        # Not fatal when whisper fallback is on: captions still work, just with local whisper.
+        row(has or cfg.captions.fallback_to_whisper, el_env,
+            f"set (captions: ElevenLabs {cfg.captions.elevenlabs.model})" if has
+            else "not set; captions fall back to local whisper (see README)")
     sfx = cfg.paths.sfx_dir
     has_sfx = sfx.is_dir() and any(f.suffix.lower() in (".wav", ".mp3", ".ogg", ".flac", ".m4a") for f in sfx.iterdir())
     row(has_sfx or not cfg.render.effects.whoosh, "sfx", str(sfx) if has_sfx else f"no sound files in {sfx}")

@@ -412,8 +412,13 @@ def transcribe_window(model: Any, video: Path, start: float, end: float, beam_si
     audio = np.frombuffer(proc.stdout, dtype="<i2").astype(np.float32) / 32768.0
     if not audio.size:
         return []
-    segments, _info = model.transcribe(audio, language=language, beam_size=beam_size,
-                                       word_timestamps=True, vad_filter=True)
+    # Batched decoding: each speech segment is decoded on its own at temperature 0. The plain
+    # sequential decode loops on repetitive yelling ("come on, come on, ...") and then falls back
+    # to random sampling, which sometimes returns a single junk word for the whole clip.
+    from faster_whisper import BatchedInferencePipeline
+
+    segments, _info = BatchedInferencePipeline(model=model).transcribe(
+        audio, language=language, beam_size=beam_size, word_timestamps=True, batch_size=8)
     return [{"word": w.word.strip(), "start": round(a + w.start, 3), "end": round(a + w.end, 3),
              "probability": round(w.probability, 3)}
             for s in segments for w in (s.words or []) if w.word.strip()]

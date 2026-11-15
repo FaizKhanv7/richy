@@ -38,6 +38,10 @@ class PathsConfig(_Section):
         return self.assets_dir / "emoji"
 
     @property
+    def gameplay_dir(self) -> Path:
+        return self.assets_dir / "gameplay"
+
+    @property
     def raw_dir(self) -> Path:
         return self.data_dir / "raw"
 
@@ -84,6 +88,29 @@ class IngestConfig(_Section):
         None, description="e.g. 'firefox' to use your own login for members-only/age-restricted VODs"
     )
     cookies_file: Optional[Path] = None
+    chat: bool = Field(
+        True, description="Also download the chat replay (Twitch VODs, YouTube stream VODs) for highlight detection"
+    )
+    chat_workers: int = Field(8, ge=1, le=32, description="Parallel requests when downloading Twitch chat")
+
+
+class ElevenLabsConfig(_Section):
+    model: str = Field("scribe_v3", description="ElevenLabs speech-to-text model (scribe_v3, scribe_v2)")
+    api_key_env: str = Field("ELEVENLABS_API_KEY", description="Env var holding the ElevenLabs API key")
+    tag_audio_events: bool = Field(False, description="Tag (laughter) etc.; they are never shown as captions")
+    keyterms: list[str] = Field(default_factory=list, description="Names/slang to spell right (adds 20% cost)")
+    max_retries: int = Field(3, ge=0)
+    timeout_seconds: float = Field(120.0, gt=0)
+
+
+class CaptionsConfig(_Section):
+    """Which engine transcribes each clip for its burned-in captions."""
+
+    provider: Literal["elevenlabs", "whisper"] = "elevenlabs"
+    fallback_to_whisper: bool = Field(
+        True, description="Use local whisper (transcribe.clip_model) if ElevenLabs has no key or fails"
+    )
+    elevenlabs: ElevenLabsConfig = Field(default_factory=ElevenLabsConfig)
 
 
 class TranscribeConfig(_Section):
@@ -133,9 +160,27 @@ class LLMConfig(_Section):
 
 
 class SignalWeights(_Section):
-    llm: float = Field(0.6, ge=0)
-    energy: float = Field(0.25, ge=0)
-    chat: float = Field(0.15, ge=0)
+    """Renormalized over the signals that are available. Chat is the strongest signal when a
+    replay exists (it's what makes live mode good), so it gets the biggest share."""
+
+    llm: float = Field(0.4, ge=0)
+    energy: float = Field(0.15, ge=0)
+    chat: float = Field(0.45, ge=0)
+
+
+class RerankConfig(_Section):
+    """Second LLM pass: the strongest candidates are shown to the model side by side, with a
+    minute of transcript, chat reactions and loudness around each, to pick the truly good ones
+    and set clean start/end points."""
+
+    enabled: bool = True
+    candidates_factor: float = Field(2.5, ge=1, description="Rerank top_n x this many candidates")
+    context_before_seconds: float = Field(40.0, ge=5, description="Transcript shown before each candidate's peak")
+    context_after_seconds: float = Field(20.0, ge=5, description="...and after it")
+    batch_size: int = Field(6, ge=1, le=20, description="Candidates per request (they're compared to each other)")
+    weight: float = Field(0.6, ge=0, le=1, description="Final score = weight x rerank + (1 - weight) x signals")
+    min_clip_seconds: float = Field(15.0, ge=5)
+    max_clip_seconds: float = Field(55.0, ge=10)
 
 
 class DetectConfig(_Section):
@@ -149,13 +194,22 @@ class DetectConfig(_Section):
     chat_baseline_seconds: float = Field(120.0, ge=5)
     chat_smooth_seconds: float = Field(5.0, ge=1)
     chat_spike_z: float = Field(2.0, gt=0)
+    chat_delay_seconds: float = Field(
+        5.0, ge=0, description="Chat reacts after the moment; the chat curve is shifted back by this much"
+    )
+    chat_reaction_boost: float = Field(
+        2.0, ge=0, description="Extra weight for reaction messages (KEKW, LMAO, ???, W, 'clip it', ...)"
+    )
+    snap_to_pauses: bool = Field(True, description="Move clip start/end to the nearest pause so clips don't cut mid-sentence")
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    rerank: RerankConfig = Field(default_factory=RerankConfig)
 
 
 class StackedLayout(_Section):
     """Footage centered in the top part, blurred zoomed copy of the same footage behind everything."""
 
-    fg_region: float = Field(2 / 3, gt=0.2, le=1, description="Fraction of the height the footage is centered in")
+    fg_region: float = Field(2 / 3, gt=0.2, le=1, description="Max fraction of the height the footage may take")
+    fg_center: float = Field(0.5, ge=0, le=1, description="Vertical center of the footage (0.5 = middle of the frame)")
     fg_zoom: float = Field(1.0, ge=1, le=3, description=">1 crops the sides to make the footage bigger")
     bg_blur: int = Field(12, ge=0, le=50)
     bg_darken: float = Field(0.15, ge=0, le=1)
@@ -165,6 +219,43 @@ class CropLayout(_Section):
     """Plain center crop to 9:16 (good for vertical-friendly footage / facecam-only)."""
 
     x_center: float = Field(0.5, ge=0, le=1, description="Horizontal crop center, 0 = left, 1 = right")
+
+
+Style = Literal["default", "gameplay", "facecam"]
+STYLES: tuple[str, ...] = ("default", "gameplay", "facecam")
+
+
+class GameplayStyle(_Section):
+    """style: gameplay -- the clip on top, muted background gameplay (random pick) on the bottom."""
+
+    urls: list[str] = Field(
+        default_factory=list,
+        description="YouTube links of background gameplay; one is picked at random per clip and downloaded "
+                    "once (video only) to assets/gameplay/. Any .mp4/.mkv/.webm you drop there is used too.",
+    )
+    max_height: int = Field(1080, ge=360, le=2160, description="Download quality cap for gameplay videos")
+    split: float = Field(0.5, ge=0.25, le=0.75, description="Fraction of the height the clip takes (top)")
+    skip_seconds: float = Field(30.0, ge=0, description="Never start the gameplay within this many seconds of either end")
+    x_center: float = Field(0.5, ge=0, le=1, description="Horizontal crop center of the clip on top")
+    caption_y: float = Field(0.5, gt=0, lt=1, description="Caption line in this style (0.5 = on the seam)")
+
+
+class FacecamStyle(_Section):
+    """style: facecam -- the streamer's webcam on top, the rest of the gameplay on the bottom."""
+
+    region: Optional[list[float]] = Field(
+        None, min_length=4, max_length=4,
+        description="Webcam box [x, y, w, h] as fractions of the source frame; null = detect automatically",
+    )
+    split: float = Field(0.4, ge=0.2, le=0.7, description="Fraction of the height the facecam takes (top)")
+    padding: float = Field(0.15, ge=0, le=1, description="Extra room around a detected cam box (fraction of its size)")
+    gameplay_x_center: float = Field(0.5, ge=0, le=1, description="Horizontal crop center of the gameplay (bottom)")
+    gameplay_zoom: float = Field(1.0, ge=1, le=3, description=">1 zooms into the gameplay further")
+    samples: int = Field(16, ge=4, le=60, description="Frames analysed per clip to find the webcam")
+    fallback: Literal["default", "gameplay"] = Field(
+        "default", description="Style used when no webcam is found (e.g. full-screen camera / just-chatting)"
+    )
+    caption_y: float = Field(0.5, gt=0, lt=1, description="Caption line in this style (emoji pop up just above it)")
 
 
 class SubtitleConfig(_Section):
@@ -191,18 +282,36 @@ class EmojiTrigger(_Section):
 
 def _default_emoji_triggers() -> dict[str, "EmojiTrigger"]:
     t = {
-        "laugh": ("😂", ["lol", "lmao", "lmfao", "haha", "hahaha", "funny", "hilarious", "laughing", "joke"]),
-        "fire": ("🔥", ["fire", "insane", "lit", "sick", "goated", "cooking", "heat"]),
-        "shock": ("😱", ["no way", "oh my god", "omg", "shocked", "scary", "scared", "terrifying", "what the"]),
-        "skull": ("💀", ["dead", "died", "dying", "skull", "rip", "killed"]),
-        "money": ("💰", ["money", "cash", "dollars", "rich", "paid", "million", "bucks"]),
-        "win": ("🏆", ["win", "won", "winner", "victory", "champion", "clutch", "gg"]),
-        "love": ("❤️", ["love", "heart", "cute", "adorable"]),
-        "eyes": ("👀", ["sus", "suspicious", "look at", "watch this", "wait what"]),
-        "hundred": ("💯", ["facts", "exactly", "hundred percent", "for real", "fr"]),
-        "clap": ("👏", ["congrats", "congratulations", "amazing", "perfect", "applause", "respect"]),
-        "angry": ("😡", ["angry", "mad", "furious", "rage", "pissed"]),
-        "brain": ("🧠", ["genius", "smart", "big brain", "brain"]),
+        "laugh": ("😂", ["lol", "lmao", "lmfao", "haha", "hahaha", "ha ha", "funny", "hilarious", "laughing",
+                        "laugh", "joke", "joking", "kidding", "comedy", "bruh", "goofy", "silly", "ridiculous"]),
+        "fire": ("🔥", ["fire", "insane", "lit", "sick", "goated", "cooking", "cooked", "heat", "crazy", "lets go",
+                       "let's go", "go go", "huge", "massive", "best", "beast", "hard", "nuts", "wild", "hype",
+                       "sheesh", "dope", "epic", "legendary", "unreal", "fast", "speed"]),
+        "shock": ("😱", ["no way", "oh my god", "omg", "oh my gosh", "shocked", "scary", "scared", "terrifying",
+                        "what the", "wtf", "holy", "oh no", "no no", "wow", "whoa", "woah", "jesus", "yikes",
+                        "unbelievable", "impossible", "how", "bro what"]),
+        "skull": ("💀", ["dead", "died", "dying", "die", "skull", "rip", "killed", "kill", "i'm done", "im done",
+                        "crying", "bro", "nah", "nope", "trash", "worst", "terrible", "fail", "failed", "lost",
+                        "lose", "embarrassing", "cringe"]),
+        "money": ("💰", ["money", "cash", "dollars", "dollar", "rich", "paid", "pay", "million", "billion",
+                        "thousand", "bucks", "expensive", "buy", "bought", "price", "free", "coins", "v bucks"]),
+        "win": ("🏆", ["win", "won", "winner", "winning", "victory", "champion", "clutch", "gg", "first place",
+                      "number one", "dub", "goat", "w", "beat", "trophy"]),
+        "love": ("❤️", ["love", "heart", "cute", "adorable", "beautiful", "sweet", "thank you", "thanks",
+                       "appreciate", "miss you", "friend", "family", "mom", "baby"]),
+        "eyes": ("👀", ["sus", "suspicious", "look at", "look", "watch this", "watch", "wait what", "wait",
+                       "see", "secret", "hidden", "spy", "lowkey", "peep", "check this", "new"]),
+        "hundred": ("💯", ["facts", "exactly", "hundred percent", "for real", "fr", "true", "real", "literally",
+                          "honestly", "definitely", "yes", "yeah yeah", "deadass", "on god", "promise"]),
+        "clap": ("👏", ["congrats", "congratulations", "amazing", "perfect", "applause", "respect", "nice",
+                       "good job", "well done", "proud", "incredible", "awesome", "great"]),
+        "angry": ("😡", ["angry", "mad", "furious", "rage", "pissed", "hate", "annoying", "stupid", "shut up",
+                        "why", "come on", "seriously", "ugh"]),
+        "brain": ("🧠", ["genius", "smart", "big brain", "brain", "idea", "think", "thinking", "plan",
+                        "strategy", "iq", "learn", "know"]),
+        "think": ("🤔", ["hmm", "maybe", "what if", "wonder", "confused", "question", "really", "huh", "weird"]),
+        "game": ("🎮", ["game", "gaming", "play", "playing", "fortnite", "minecraft", "level", "boss", "controller"]),
+        "food": ("🍕", ["food", "eat", "eating", "hungry", "pizza", "burger", "chicken", "snack", "delicious"]),
     }
     return {k: EmojiTrigger(emoji=e, words=w) for k, (e, w) in t.items()}
 
@@ -213,8 +322,11 @@ class EmojiConfig(_Section):
     enabled: bool = True
     size: int = Field(170, ge=32, le=600, description="Emoji size in px (output frame)")
     duration_seconds: float = Field(1.3, ge=0.4, le=5, description="How long each emoji stays up")
-    max_per_clip: int = Field(4, ge=0, le=20)
-    min_gap_seconds: float = Field(4.0, ge=0, description="Minimum time between two pop-ups")
+    max_per_clip: int = Field(6, ge=0, le=30)
+    min_per_clip: int = Field(
+        4, ge=0, le=30, description="If trigger words give fewer, fill in emoji on emphatic words (!, ?, CAPS, after pauses)"
+    )
+    min_gap_seconds: float = Field(2.5, ge=0, description="Minimum time between two pop-ups")
     y_offset: int = Field(190, description="Pixels above the subtitle line (subtitles.y_position)")
     font: str = Field("C:/Windows/Fonts/seguiemj.ttf", description="Color emoji font used to draw the emoji")
     triggers: dict[str, EmojiTrigger] = Field(default_factory=_default_emoji_triggers)
@@ -236,9 +348,14 @@ class RenderConfig(_Section):
     width: int = Field(1080, ge=144)
     height: int = Field(1920, ge=256)
     fps: int = Field(30, ge=10, le=60)
-    layout: Literal["stacked", "crop"] = "stacked"
+    style: Style = Field(
+        "default", description="default (layout below) | gameplay (clip over random gameplay) | facecam (cam over gameplay)"
+    )
+    layout: Literal["stacked", "crop"] = Field("stacked", description="Layout of the default style")
     stacked: StackedLayout = Field(default_factory=StackedLayout)
     crop: CropLayout = Field(default_factory=CropLayout)
+    gameplay: GameplayStyle = Field(default_factory=GameplayStyle)
+    facecam: FacecamStyle = Field(default_factory=FacecamStyle)
     subtitles: SubtitleConfig = Field(default_factory=SubtitleConfig)
     emoji: EmojiConfig = Field(default_factory=EmojiConfig)
     effects: EffectsConfig = Field(default_factory=EffectsConfig)
@@ -297,12 +414,25 @@ class Settings(_Section):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     ingest: IngestConfig = Field(default_factory=IngestConfig)
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
+    captions: CaptionsConfig = Field(default_factory=CaptionsConfig)
     detect: DetectConfig = Field(default_factory=DetectConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
     live: LiveConfig = Field(default_factory=LiveConfig)
 
     # Where this config came from (None = defaults). Not a YAML field.
     source: Optional[Path] = Field(None, exclude=True)
+
+
+def with_style(cfg: Settings, style: str | None) -> Settings:
+    """A copy of `cfg` rendering in `style` (None = unchanged)."""
+    if not style or style == cfg.render.style:
+        return cfg
+    if style not in STYLES:
+        raise RichyError(f"Unknown style {style!r}; choose one of: {', '.join(STYLES)}")
+    out = cfg.model_copy(deep=True)
+    out.render.style = style  # type: ignore[assignment]
+    out.source = cfg.source
+    return out
 
 
 def load_config(path: Path | None = None) -> Settings:

@@ -15,6 +15,7 @@ dependencies = [
     "faster-whisper>=1.0.3",
     "numpy>=1.24",
     "pillow>=10.0",
+    "opencv-python-headless>=4.8,<5",  # facecam style: face detection (5.x dropped the bundled detectors)
     "groq>=0.30",
     "pydantic>=2.5",
     "pyyaml>=6.0",

@@ -8,7 +8,9 @@ Work:    data/clips/.work/<id>_<n>/   subs.ass
 
 Each clip is a single ffmpeg pass (plus a quick audio-only loudness measurement):
   input seek + re-encode     frame-accurate cut
-  layout (LAYOUTS registry)  e.g. "stacked": footage centered in the top 2/3, blurred zoomed copy behind
+  style (styles.py)          default: a layout from LAYOUTS, e.g. "stacked" (footage centered in the
+                             top 2/3, blurred zoomed copy behind); gameplay: clip over muted background
+                             gameplay; facecam: the streamer's webcam over the rest of the gameplay
   zoompan                    zoom-out intro transition + zoom punch at the peak
   ass                        word-by-word highlighted captions, 2-3 words at a time
   amix + loudnorm            whoosh SFX on the intro, then normalize to -14 LUFS (two-pass)
@@ -29,9 +31,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .captions import provider_name as caption_provider
 from .config import RenderConfig, Settings, SubtitleConfig
 from .detect import moments_path
 from .emoji import canvas_size, pick_pops, pop_frames
+from .styles import GameplayPick, facecam_graph, find_facecam, gameplay_graph, pick_gameplay, split_heights
 from .utils import (
     RichyError,
     ffprobe,
@@ -46,6 +50,7 @@ from .utils import (
 log = logging.getLogger("richy.render")
 
 SFX_EXTS = (".wav", ".mp3", ".ogg", ".flac", ".m4a")
+CAPTION_CACHE_VERSION = 2  # bump to re-transcribe cached clip captions (v2: batched whisper + fallback)
 
 
 class RenderError(RichyError):
@@ -72,9 +77,11 @@ def _even(x: float) -> int:
 # --------------------------------------------------------------------------- layouts
 
 def _layout_stacked(rc: RenderConfig, src: str, out: str) -> str:
-    """Footage centered in the top `fg_region` of the frame, over a blurred, zoomed copy of itself."""
+    """Footage (at most `fg_region` of the height) centered at `fg_center` of the frame, over a
+    blurred, zoomed copy of itself."""
     W, H, L = rc.width, rc.height, rc.stacked
     region = _even(H * L.fg_region)
+    cy = H * L.fg_center
     fg_w = _even(W * L.fg_zoom)
     bw, bh = _even(W / 4), _even(H / 4)  # blur at quarter resolution: same look, ~16x cheaper
     blur = min(L.bg_blur, bw // 4, bh // 4)
@@ -87,7 +94,7 @@ def _layout_stacked(rc: RenderConfig, src: str, out: str) -> str:
         f"[{src}]split=2[lbg][lfg];"
         f"[lbg]{bg_chain},scale={W}:{H},setsar=1[lbg2];"
         f"[lfg]scale={fg_w}:-2,crop='min(iw,{W})':'min(ih,{region})',setsar=1[lfg2];"
-        f"[lbg2][lfg2]overlay=x=(W-w)/2:y=({region}-h)/2[{out}]"
+        f"[lbg2][lfg2]overlay=x=(W-w)/2:y='max(0,min(H-h,{cy:.1f}-h/2))'[{out}]"
     )
 
 
@@ -264,25 +271,65 @@ def _render_one(
     has_audio: bool,
     threads: int,
     progress: Any,
-) -> None:
+    src_size: tuple[int, int] = (1920, 1080),
+    gameplay: GameplayPick | None = None,
+) -> dict[str, Any]:
     rc = cfg.render
     start, end = float(moment["start"]), float(moment["end"])
     dur = end - start
     peak = float(moment["peak"]) - start
     work.mkdir(parents=True, exist_ok=True)
+    tag = f"Clip {moment['rank']}"
+
+    # style: which one this clip actually gets (facecam falls back when there's no webcam)
+    style, info = rc.style, {}
+    crop = None
+    if style == "facecam":
+        ht, _ = split_heights(rc, rc.facecam.split)
+        fc = find_facecam(video, start, dur, rc.facecam, src_size[0], src_size[1], rc.width / ht)
+        if fc.crop is None:
+            log.warning("%s: no facecam found (%s); using the '%s' style.", tag, fc.reason, rc.facecam.fallback)
+            style = rc.facecam.fallback
+            info["facecam"] = {"found": False, "reason": fc.reason}
+        else:
+            crop = fc.crop
+            log.info("%s: facecam at %s (%s)", tag, [int(v) for v in crop.as_list()], fc.reason)
+            info["facecam"] = {"found": True, "reason": fc.reason, "crop": crop.as_list(),
+                               "cam": fc.cam.as_list() if fc.cam else None}
+    if style == "gameplay" and gameplay is None:
+        raise RenderError("style 'gameplay' needs a background video (see render.gameplay in config.yaml)")
+    info["style"] = style
+    if style != "default":  # captions + emoji sit around the seam of the split screen
+        rc = rc.model_copy(deep=True)
+        rc.subtitles.y_position = (rc.gameplay if style == "gameplay" else rc.facecam).caption_y
 
     inputs = ["-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(video)]
     if whoosh:
         inputs += ["-i", str(whoosh)]
+    n_inputs = 2 if whoosh else 1
+    style_inputs: list[str] = []
+    if style == "gameplay" and gameplay:
+        # -an: the background is always muted (its audio is never even decoded)
+        style_inputs = ["-an", "-stream_loop", "-1", "-ss", f"{gameplay.start:.3f}", "-i", str(gameplay.path)]
+        info["gameplay"] = {"file": gameplay.path.name, "start": gameplay.start}
 
     # video
-    v = [f"[0:v]fps={rc.fps},setsar=1[src]", LAYOUTS[rc.layout](rc, "src", "laid")]
-    last = "laid"
     zoom = _zoom_expr(rc, dur, peak)
-    if zoom:
-        v.append(f"[{last}]zoompan=z='{zoom}':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-                 f":s={rc.width}x{rc.height}:fps={rc.fps}[zoomed]")
-        last = "zoomed"
+    v = [f"[0:v]fps={rc.fps},setsar=1[src]"]
+    if style == "gameplay":
+        v += gameplay_graph(rc, zoom, "src", n_inputs, "laid")
+        n_inputs += 1
+        last = "laid"
+    elif style == "facecam" and crop is not None:
+        v += facecam_graph(rc, zoom, "src", crop, "laid")
+        last = "laid"
+    else:
+        v.append(LAYOUTS[rc.layout](rc, "src", "laid"))
+        last = "laid"
+        if zoom:
+            v.append(f"[{last}]zoompan=z='{zoom}':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                     f":s={rc.width}x{rc.height}:fps={rc.fps}[zoomed]")
+            last = "zoomed"
 
     words = _clip_words(transcript, start, end) if transcript else []
     # Emoji pop-ups: each is an extra image-sequence input, shifted to its word's time and
@@ -293,8 +340,8 @@ def _render_one(
         c = canvas_size(ec)
         cy = int(rc.height * rc.subtitles.y_position) - ec.y_offset
         jitter = (-70, 80, -30, 50)
-        first_idx = 2 if whoosh else 1
-        for k, pop in enumerate(pick_pops(words, ec, dur)):
+        first_idx = n_inputs
+        for k, pop in enumerate(pick_pops(words, ec, dur, moment.get("category"))):
             frames = pop_frames(pop, ec, cfg.paths.emoji_dir, rc.fps)
             if frames is None:
                 continue
@@ -345,7 +392,7 @@ def _render_one(
 
     tmp = out_path.with_name(out_path.stem + ".tmp.mp4")
     run_ffmpeg(
-        [*inputs, *emoji_inputs, "-filter_complex", ";".join(v) + ";" + a, "-map", "[v]", "-map", "[a]",
+        [*inputs, *style_inputs, *emoji_inputs, "-filter_complex", ";".join(v) + ";" + a, "-map", "[v]", "-map", "[a]",
          "-c:v", "libx264", "-preset", rc.preset, "-crf", str(rc.crf), "-profile:v", "high",
          "-c:a", "aac", "-b:a", rc.audio_bitrate, "-ar", "48000",
          "-movflags", "+faststart", "-threads", str(threads), "-t", f"{dur:.3f}", str(tmp)],
@@ -355,6 +402,7 @@ def _render_one(
         cwd=work,
     )
     replace_with_retry(tmp, out_path)  # the dashboard may briefly hold the old file open
+    return info
 
 
 # --------------------------------------------------------------------------- public API
@@ -369,38 +417,46 @@ def _render_signature(cfg: Settings, moment: dict[str, Any], transcript: dict[st
         "moment": {k: moment[k] for k in ("start", "end", "peak")},
         "render": cfg.render.model_dump(mode="json", exclude={"workers"}),
         "transcript": transcript.get("created_at") if transcript else None,
-        "clip_model": cfg.transcribe.clip_model,
+        "captions": caption_provider(cfg) if transcript_refined(cfg) else None,
         "whoosh": whoosh.name if whoosh else None,
     }
 
 
+def transcript_refined(cfg: Settings) -> bool:
+    return bool(cfg.captions.provider == "elevenlabs" or cfg.transcribe.clip_model)
+
+
 def _refine_transcripts(cfg: Settings, video_id: str, video: Path, moments: list[dict[str, Any]],
-                        clip_model: str, language: str | None) -> dict[int, tuple[dict[str, Any], Path]]:
-    """Re-transcribe each clip's window with `clip_model` (beam 5), cached per clip in
-    data/transcripts/<id>.clips/<rank>.json. One model load for all clips; ~35 s of audio each."""
+                        language: str | None,
+                        full_words: list[dict[str, Any]] | None = None) -> dict[int, tuple[dict[str, Any], Path]]:
+    """Re-transcribe each clip's window for its captions (ElevenLabs Scribe, or whisper
+    clip_model as fallback), cached per clip in data/transcripts/<id>.clips/<rank>.json."""
     from datetime import datetime, timezone
 
-    from .transcribe import _load_model, transcribe_window
+    from .captions import CaptionTranscriber
 
     out_dir = cfg.paths.transcripts_dir / f"{video_id}.clips"
     out_dir.mkdir(parents=True, exist_ok=True)
     result: dict[int, tuple[dict[str, Any], Path]] = {}
-    model = None
+    engine = None
+    provider = caption_provider(cfg)
     for m in moments:
         path = out_dir / f"{m['rank']}.json"
         try:
             cached = read_json(path) if path.exists() else None
         except (OSError, ValueError):
             cached = None
-        if cached and cached.get("model") == clip_model and cached.get("window") == [m["start"], m["end"]]:
+        if (cached and cached.get("model") == provider and cached.get("window") == [m["start"], m["end"]]
+                and cached.get("version") == CAPTION_CACHE_VERSION):
             result[m["rank"]] = (cached, path)
             continue
-        if model is None:
-            log.info("Refining captions of %d clip(s) with whisper '%s'...", len(moments), clip_model)
-            model = _load_model(cfg.transcribe.model_copy(update={"model": clip_model}))
-        words = transcribe_window(model, video, float(m["start"]), float(m["end"]), beam_size=5, language=language)
-        data = {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": clip_model,
-                "window": [m["start"], m["end"]], "language": language, "words": words}
+        if engine is None:
+            engine = CaptionTranscriber(cfg, language=language)
+            log.info("Transcribing captions of %d clip(s) with %s...", len(moments), engine.name)
+        words = engine.words(video, float(m["start"]), float(m["end"]), reference=full_words)
+        data = {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": engine.name,
+                "version": CAPTION_CACHE_VERSION,
+                "window": [m["start"], m["end"]], "language": engine.language, "words": words}
         write_json_atomic(path, data)
         result[m["rank"]] = (data, path)
     return result
@@ -444,7 +500,10 @@ def render(
     transcript = read_json(tpath) if tpath.exists() else None
     if rc.subtitles.enabled and transcript is None:
         log.warning("No transcript at %s; rendering without subtitles.", tpath)
-    has_audio = any(s.get("codec_type") == "audio" for s in ffprobe(video).get("streams", []))
+    streams = ffprobe(video).get("streams", [])
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    vs = next((s for s in streams if s.get("codec_type") == "video"), {})
+    src_size = (int(vs.get("width") or 1920), int(vs.get("height") or 1080))
     whoosh = _find_whoosh(cfg)
     cfg.paths.ensure()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -455,7 +514,7 @@ def render(
         out = out_dir / f"{video_id}_{m['rank']}.mp4"
         sidecar = out.with_suffix(".json")
         sig = _render_signature(cfg, m, transcript, whoosh)
-        base = dict(rank=m["rank"], path=out, start=m["start"], end=m["end"], score=m["score"],
+        base = dict(rank=m["rank"], path=out, start=m["start"], end=m["end"], score=m.get("score") or 0.0,
                     category=m.get("category", "none"), reason=m.get("reason", ""))
         if not force and out.exists() and sidecar.exists():
             try:
@@ -474,16 +533,29 @@ def render(
     # Per-clip transcripts: the full transcript, or (draft + refine mode) a re-transcription of
     # just this clip with transcribe.clip_model. Live clips bring their own and are never refined.
     clip_tr: dict[int, tuple[dict[str, Any] | None, Path]] = {m["rank"]: (transcript, tpath) for m, *_ in jobs}
-    clip_model = cfg.transcribe.clip_model
-    if jobs and clip_model and transcript_path is None and (rc.subtitles.enabled or rc.emoji.enabled):
-        clip_tr.update(_refine_transcripts(cfg, video_id, video, [m for m, *_ in jobs], clip_model,
-                                           (transcript or {}).get("language")))
+    if jobs and transcript_refined(cfg) and transcript_path is None and (rc.subtitles.enabled or rc.emoji.enabled):
+        # The full transcript is only a valid fallback when the clip is cut from the same file
+        # it was made from (not a downloaded section with its own timeline).
+        same_file = video == (cfg.paths.raw_dir / f"{video_id}.mp4").resolve()
+        clip_tr.update(_refine_transcripts(cfg, video_id, video, [m for m, *_ in jobs],
+                                           (transcript or {}).get("language"),
+                                           (transcript or {}).get("words") if same_file else None))
+
+    # Background gameplay is picked (and downloaded, the first time) before the progress bars start.
+    picks: dict[int, GameplayPick] = {}
+    if jobs and (rc.style == "gameplay" or (rc.style == "facecam" and rc.facecam.fallback == "gameplay")):
+        for m, *_ in jobs:
+            picks[m["rank"]] = pick_gameplay(cfg, f"{video_id}_{m['rank']}_{m['start']}",
+                                             float(m["end"]) - float(m["start"]))
+    if jobs and rc.style != "default":
+        log.info("Style: %s", rc.style)
 
     if jobs:
         with make_progress() as progress, ThreadPoolExecutor(n_workers) as pool:
             futures = {
                 pool.submit(_render_one, cfg, video, m, clip_tr[m["rank"]][0], out,
-                            work_root / f"{video_id}_{m['rank']}", whoosh, has_audio, threads, progress):
+                            work_root / f"{video_id}_{m['rank']}", whoosh, has_audio, threads, progress,
+                            src_size, picks.get(m["rank"])):
                 (m, out, sidecar, sig, base)
                 for m, out, sidecar, sig, base in jobs
             }
@@ -491,7 +563,7 @@ def render(
                 for fut in as_completed(futures):
                     m, out, sidecar, sig, base = futures[fut]
                     try:
-                        fut.result()
+                        style_info = fut.result()
                     except RichyError as e:
                         log.error("Clip %d failed: %s", m["rank"], e)
                         results[m["rank"]] = ClipResult(**base, status="failed", error=str(e))
@@ -501,6 +573,7 @@ def render(
                         # lets the dashboard re-render the clip without knowing where it came from
                         "source": str(video.resolve()),
                         "transcript_path": str(clip_tr[m["rank"]][1].resolve()),
+                        "style": style_info,
                     })
                     results[m["rank"]] = ClipResult(**base, status="rendered")
             except BaseException:

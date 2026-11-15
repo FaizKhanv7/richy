@@ -23,7 +23,10 @@ richy/
   ingest.py      download VODs
   live.py        record live streams, watch chat + audio, clip spikes as they happen
   transcribe.py  word-level transcripts (faster-whisper, resumable)
-  detect.py      rank highlight moments (audio energy + Groq LLM + optional chat)
+  chat.py        download chat replays for VODs (Twitch, YouTube streams)
+  detect.py      rank highlight moments (chat + audio energy + Groq LLM, then an LLM rerank)
+  captions.py    per-clip caption transcription (ElevenLabs Scribe, whisper fallback)
+  trim.py        cut the head/tail or middle sections out of a rendered clip
   render.py      cut, reframe to 9:16, animated subtitles, zoom/whoosh, loudness
   pipeline.py    wires the stages together
   dashboard.py   local review UI (FastAPI) + dashboard.html (single page, no build step)
@@ -148,6 +151,20 @@ The key is read only from the environment, never from `config.yaml`, so it can't
 commit. To run detection without an LLM (audio energy and chat only), set
 `detect.llm.enabled: false`.
 
+### 6. ElevenLabs API key (for captions)
+
+Captions are transcribed with ElevenLabs Scribe. Create a key at
+https://elevenlabs.io/app/settings/api-keys (it needs speech-to-text access), then:
+
+```powershell
+setx ELEVENLABS_API_KEY "sk_..."
+```
+
+Open a new terminal afterwards. Like the Groq key, it's only read from the environment. Without
+it, captions fall back to local whisper (`transcribe.clip_model`) and print a warning; set
+`captions.provider: whisper` to use whisper on purpose. Each clip sends only its ~35 s of
+audio, so a 15-clip run costs about 9 minutes of transcription.
+
 ### Check everything
 
 `clipper doctor` checks Python, ffmpeg/ffprobe, Deno, the Python packages, the Groq key, the
@@ -168,8 +185,29 @@ clipper render VIDEO_ID --workers 2  # render every moment to data/clips/
 clipper run "<url>" --top 10              # all four stages, then a summary table
 clipper run "<url>" --top 10 --dry-run    # stop after detect and print the moments
 
+clipper clip "<url>" 1:23:45 1:24:20      # clip an exact range yourself (captions included)
+
 clipper dashboard                         # review clips in the browser (http://localhost:8765)
+
+clipper run "<url>" --style gameplay      # clip on top, random muted gameplay below
+clipper run "<url>" --style facecam       # streamer's webcam on top, the gameplay below
 ```
+
+### clip (pick the timestamps yourself)
+
+When detection starts a clip too early or misses the good part, give the exact range:
+
+```powershell
+clipper clip "https://www.twitch.tv/videos/123456789" 1:23:45 1:24:20 --title "He actually did it"
+clipper clip VIDEO_ID 5025 5060           # a video that's already in data/raw/
+```
+
+Times can be `1:23:45`, `83:45`, `5025` (seconds) or `1h23m45s`. If the full video isn't
+downloaded yet, only that part (plus 3 s of padding) is downloaded to `data/raw/sections/`, so
+clipping 30 s of a 6-hour stream takes seconds. The clip is captioned and rendered like any
+other (no zoom punch, since you chose the framing), saved as `data/clips/<id>_900.mp4` (901,
+902, ... for more), and shows up in the dashboard. The dashboard also has **From / To** boxes
+under the link box with a **Clip this part** button.
 
 `run` skips any stage whose output already exists and is up to date. Detect also checks that
 its settings haven't changed, and render checks each clip's sidecar. So after tweaking
@@ -192,7 +230,13 @@ Global options go before the command: `clipper -v -c path\to\config.yaml transcr
   `ingest.cookies_from_browser: firefox`. Chrome's cookie store is often locked on Windows
   while Chrome is open, so Firefox is more reliable. You can also export a `cookies.txt` and
   set `ingest.cookies_file`.
-- Live streams are rejected for now (live recording is coming).
+- Live streams are rejected here; use `clipper live` for those.
+- **Chat replay:** for Twitch VODs and YouTube stream VODs, the chat replay is downloaded too
+  (`data/raw/<video_id>.chat.json`). Chat is the strongest highlight signal, and it's what makes
+  live mode good. Twitch chat comes from Twitch's public web API in parallel ranges
+  (`ingest.chat_workers`). YouTube chat only exists for videos that were streams or premieres;
+  normal uploads have none. Rerunning `clipper run` on an already-downloaded VOD fetches the
+  chat if it's missing. Set `ingest.chat: false` to skip it.
 
 ### transcribe
 
@@ -201,10 +245,11 @@ Global options go before the command: `clipper -v -c path\to\config.yaml transcr
   decodes 8 at a time, which uses all your cores instead of a few.
 - **Draft + refine (default):** the full video is transcribed with the fast `base` model. That
   text is only used to *find* moments, and small mistakes don't matter there. At render time,
-  each clip's ~35 s is re-transcribed with `small` at beam 5 (`transcribe.clip_model`), so the
-  captions are as accurate as before. Refined transcripts are cached in
-  `data/transcripts/<id>.clips/`. To transcribe everything with `small` instead (slower), set
-  `model: small` and `clip_model: null`.
+  each clip's ~35 s is re-transcribed for its captions with **ElevenLabs Scribe**
+  (`captions.provider: elevenlabs`, model `scribe_v3`), or with local whisper `small` at beam 5
+  (`transcribe.clip_model`) if there's no ElevenLabs key. Live clips use the same engine.
+  Caption transcripts are cached in `data/transcripts/<id>.clips/`. Add names or slang that
+  keep getting misspelled to `captions.elevenlabs.keyterms`.
 - Long videos are processed in ~10-minute chunks. Each cut is moved to the quietest moment
   within ±15 s so it doesn't land mid-word. Each chunk also gets 1 s of extra audio on each
   side for context. A word belongs to the chunk where it starts, so there are no duplicates.
@@ -264,20 +309,33 @@ Each signal becomes a per-second score from 0 to 1:
    Groq's rate-limit headers instead of running into errors, and `clipper run` scores each
    transcript chunk **while the next one is still transcribing** (the LLM part is network-bound,
    transcription is CPU-bound). By the time detect starts, almost every window is already cached.
-3. **Chat velocity** (optional): if `data/raw/<id>.chat.json` exists, messages per second are
-   smoothed and z-scored the same way. Format:
-   `[{"timestamp": 123.4, "message": "LUL"}, ...]` with timestamps in **seconds from the start
-   of the video**. `{"messages": [...]}` is also accepted. With no chat log this signal is
-   skipped.
+3. **Chat** (when a chat replay exists; ingest downloads it): messages per second, where
+   *reaction* messages count extra (KEKW/LUL/LMAO, 💀, `???`, W/L, all caps; "clip it" counts
+   the most; `chat_reaction_boost`). The curve is shifted back by `chat_delay_seconds` (5 s),
+   because chat reacts after the moment happens, then z-scored like energy. Format:
+   `[{"timestamp": 123.4, "user": "...", "message": "LUL"}, ...]` with timestamps in **seconds
+   from the start of the video**.
 
-The final score is a weighted average (`detect.weights`, renormalized over the signals that
-are available). Peaks are picked from the top down. A candidate whose clip would overlap an
-already-picked clip is merged into it. Each peak becomes a clip from `peak - 25 s` to
-`peak + 10 s` (`pre_seconds` / `post_seconds`). Moments below `min_score` (0–10) are dropped.
-Output goes to `data/transcripts/<id>_moments.json`:
+The combined score is a weighted average (`detect.weights`: chat 0.45, LLM 0.4, energy 0.15,
+renormalized over the signals that are available). Peaks are picked from the top down, and a
+candidate whose clip would overlap an already-picked clip is merged into it.
+
+4. **Rerank** (`detect.rerank`): the per-window scores above are absolute and only see 30 s of
+   text, so the top ~2.5 × `top_n` candidates get a second LLM pass. The model sees each
+   candidate side by side with a minute of transcript, what chat was typing (bucketed every
+   5 s) and loudness spikes. It judges whether the moment works as a standalone short, and it
+   picks a clean start (before the setup) and end (right after the payoff), aiming for
+   20–40 s. Final score = 0.6 × rerank + 0.4 × signals. Results are cached in
+   `<id>.detect/rerank_cache.json`.
+5. **Clean edges** (`snap_to_pauses`): start and end are moved to the nearest pause in speech
+   (±2.5 s), so clips don't start or end mid-sentence.
+
+Moments below `min_score` (0–10) are dropped. Output goes to
+`data/transcripts/<id>_moments.json`:
 
 ```json
-{"rank": 1, "start": 1612.0, "end": 1647.0, "peak": 1637.0, "score": 7.4,
+{"rank": 1, "start": 1609.4, "end": 1641.2, "peak": 1637.0, "score": 7.4,
+ "signal_score": 6.8, "rerank": 8, "title": "He fell for it AGAIN",
  "signals": {"llm": 9.0, "energy": 6.1, "chat": 8.2}, "category": "funny",
  "reason": "Streamer falls for the same trap twice; audio spike +11.3 dB over baseline; chat 5.2x usual rate",
  "text": "...transcript of the clip..."}
@@ -291,8 +349,9 @@ tuning weights.
 For each moment, one ffmpeg pass produces `data/clips/<id>_<n>.mp4`:
 
 1. **Frame-accurate cut**: input seek plus re-encode (libx264, `crf 20`, `veryfast`).
-2. **Reframe to 1080×1920**: `render.layout`:
-   - `stacked` (default): the footage, full width, centered in the top two-thirds, on top of a
+2. **Reframe to 1080×1920**: the **style** (`render.style`, `--style`, or the dashboard's
+   Style picker; see [Styles](#styles)) picks the overall look. The `default` style uses `render.layout`:
+   - `stacked` (default): the footage, full width, vertically centered in the frame (`stacked.fg_center: 0.5`; lower it to move the footage up), on top of a
      blurred, darkened, zoomed copy of itself. `fg_zoom > 1` crops the sides to make the
      footage bigger.
    - `crop`: a plain 9:16 center crop (`crop.x_center` shifts it).
@@ -303,8 +362,11 @@ For each moment, one ffmpeg pass produces `data/clips/<id>_<n>.mp4`:
    or drop a `.ttf` into `assets/fonts` and set `subtitles.font` to its family name.
 4. **Emoji pop-ups**: when a trigger word is spoken ("lol" → 😂, "insane" → 🔥, "oh my god" →
    😱, "dead" → 💀, …), an emoji pops up just above the captions with a small overshoot and
-   tilt, bobs for 1.3 s, then shrinks away. There are at most 4 per clip, at least 4 s apart.
-   The words and emoji are in `render.emoji.triggers` in `config.yaml`. The emoji are drawn from
+   tilt, bobs for 1.3 s, then shrinks away. Up to 6 per clip, at least 2.5 s apart. The
+   built-in list has ~15 sets and 250+ words and phrases. If a clip still gets fewer than 4
+   (`min_per_clip`), more are added on emphatic words (ending in `!` or `?`, ALL CAPS, or right
+   after a pause) using emoji that fit the clip's category (😂💀 for funny, 🔥🏆 for hype, ...).
+   Adding `render.emoji.triggers` to `config.yaml` replaces the built-in list. The emoji are drawn from
    Windows' color emoji font (Segoe UI Emoji), or you can use your own image for a set by
    dropping `assets/emoji/<name>.png` (e.g. `laugh.png`, transparent background). Each
    animation is generated once into `assets/emoji/.cache/`, so it adds only about a second to
@@ -316,6 +378,42 @@ For each moment, one ffmpeg pass produces `data/clips/<id>_<n>.mp4`:
    Loud moments stay louder than the talking around them. (A plain two-pass `loudnorm` falls
    back to dynamic compression whenever a linear gain would clip, which flattens exactly the
    scream or explosion that made the moment worth clipping.)
+
+#### Styles
+
+| style | top | bottom |
+|---|---|---|
+| `default` | the `render.layout` above (stacked / crop) | |
+| `gameplay` | the clip, cropped to fill (`gameplay.split`, half the frame by default) | random background gameplay, muted |
+| `facecam` | the streamer's webcam (`facecam.split`, 40 % by default) | the rest of the stream's gameplay |
+
+In both split styles the captions (and emoji) move to the seam between the two halves
+(`caption_y`), and the zoom effects only apply to the top half.
+
+**gameplay**: put YouTube links under `render.gameplay.urls`. Each clip gets one at random,
+starting at a random point (never in the first or last 30 s), with its audio dropped. Each
+video is downloaded once, video only, to `assets/gameplay/` (`clipper gameplay` downloads them
+all up front; the first render otherwise does it). Any `.mp4`/`.mkv`/`.webm` you drop in that
+folder is in the pool too. The pick is seeded by the clip, so regenerating a clip keeps the
+same background.
+
+**facecam**: richy samples 16 frames of the clip and runs OpenCV's face detector on them. The
+face that stays in the same spot in most frames is the webcam: faces in the game, in a video
+the streamer is watching, or in a co-streamer's smaller cam move around or show up less, so
+they lose. Around that face it looks for the cam overlay's border (a straight edge that never
+moves), then crops the top panel from inside it, framed on the face. If the streamer looks away
+during the clip, it checks the two minutes around it too. When there's no separate cam (a
+full-screen camera, IRL / just-chatting, or nobody in the cam), the clip falls back to
+`facecam.fallback` (`default`) and the dashboard shows "facecam → default (no cam found)".
+
+To check what it finds, or to pin the cam's position for a streamer whose layout confuses it:
+
+```powershell
+clipper facecam VIDEO_ID 1:02:30     # prints the box + saves a preview PNG with it drawn on
+```
+
+then copy the printed `region: [x, y, w, h]` into `render.facecam` in `config.yaml`
+(remove it again before clipping a different streamer).
 
 Clips render in parallel (`render.workers`, default 2; `--workers` overrides it), and each
 ffmpeg gets an equal share of the CPU threads. On a Ryzen 7, a 35 s clip takes roughly
@@ -402,9 +500,17 @@ resumes where it left off. Closing the dashboard stops its jobs the same way.
 
 | tab | folder | buttons |
 |-----|--------|---------|
-| To review | `data/clips/` and `data/clips/live/` | **Approve**, **Reject**, **Regenerate** |
-| Approved | `data/approved/` | **Show in folder**, **Back to review** |
-| Rejected | `data/rejected/` | **Show in folder**, **Back to review** |
+| To review | `data/clips/` and `data/clips/live/` | **Approve**, **Reject**, **Regenerate**, **Trim**, **Download** |
+| Approved | `data/approved/` | **Show in folder**, **Back to review**, **Trim**, **Download** |
+| Rejected | `data/rejected/` | **Show in folder**, **Back to review**, **Trim**, **Download** |
+
+**Trim** opens an editor. Drag the white handles to cut the start or end. To remove a part in
+the middle, play to where it starts, press **Cut from here…** (or `C`), play to where it ends
+and press it again. `[` and `]` set the start and end at the playhead. The preview skips
+removed parts so you can watch the result before saving. Saving re-encodes the clip in a few
+seconds. The untouched render is kept in `data/originals/`, so you can reopen Trim to change
+the cut, and **Reset** + Save puts the full clip back. Regenerate keeps your trim.
+**Download** saves the clip (trimmed, if you trimmed it) through the browser.
 
 Approve and Reject **move** the clip's `.mp4` and `.json` into those folders. Nothing is ever
 deleted, and a message shows where the clip went. **Back to review** puts it back where it

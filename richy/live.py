@@ -11,7 +11,7 @@ Threads (the expensive work never blocks the cheap real-time work):
     chat       Twitch IRC (anonymous) / YouTube (pytchat) / replayed .chat.json
     main loop  every second: new segments, chat rate, spike detection, cooldown, triggers,
                buffer pruning, signals.jsonl, status line
-    worker     one clip at a time: transcribe the ~35 s snippet (model loaded once), render it.
+    worker     one clip at a time: caption the ~35 s snippet (ElevenLabs or whisper), render it.
                If triggers come faster than clips render, the queue is capped (live.max_queue)
                and further triggers are dropped and logged instead of falling behind forever.
 
@@ -659,7 +659,7 @@ def _reason(kinds: list[str], stats: dict[str, Any]) -> str:
 
 
 class Worker(threading.Thread):
-    """Transcribes and renders one clip at a time. The whisper model is loaded once."""
+    """Transcribes (captions engine, see captions.py) and renders one clip at a time."""
 
     def __init__(self, session: "LiveSession") -> None:
         super().__init__(name="clip-worker", daemon=True)
@@ -674,13 +674,15 @@ class Worker(threading.Thread):
     def run(self) -> None:
         if self.s.cfg.render.subtitles.enabled and not self.s.dry_run:
             try:
-                from .transcribe import _load_model
+                from .captions import CaptionTranscriber
 
-                tc = self.s.cfg.transcribe  # live clips are captions: use the caption model
-                self.model = _load_model(tc.model_copy(update={"model": tc.clip_model or tc.model}))
-                log.info("Whisper model ready.")
+                self.model = CaptionTranscriber(self.s.cfg, language=self.language,
+                                                whisper_beam=self.s.cfg.live.beam_size)
+                self.model.load()
+                log.info("Captions: %s ready.", self.model.name)
             except RichyError as e:
                 log.error("%s. Live clips will have no subtitles.", e)
+                self.model = None
         while True:
             job = self.q.get()
             if job is None:
@@ -701,35 +703,17 @@ class Worker(threading.Thread):
         m = job.moment
         words: list[dict[str, Any]] = []
         if self.model is not None:
-            ffmpeg = require_binary("ffmpeg")
-            a, b = max(0.0, m["start"] - 0.5), m["end"] + 0.5
-            proc = subprocess.run(
-                [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}",
-                 "-i", str(job.source), "-vn", "-ac", "1", "-ar", str(WHISPER_RATE), "-f", "s16le", "-"],
-                capture_output=True, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
-            )
-            audio = np.frombuffer(proc.stdout, dtype="<i2").astype(np.float32) / 32768.0
-            if audio.size:
-                segments, info = self.model.transcribe(
-                    audio, language=self.language, beam_size=self.s.cfg.live.beam_size,
-                    word_timestamps=True, vad_filter=True,
-                    condition_on_previous_text=False,
-                )
-                for seg in segments:
-                    for w in seg.words or []:
-                        if w.word.strip():
-                            words.append({"word": w.word.strip(), "start": round(a + w.start, 3),
-                                          "end": round(a + w.end, 3), "probability": round(w.probability, 3)})
-                if self.language is None and words and info.language_probability > 0.6:
-                    self.language = info.language
-                    log.info("Detected language '%s'; using it for the rest of the session.", info.language)
+            words = self.model.words(job.source, float(m["start"]), float(m["end"]))
+            if self.language is None and self.model.language:
+                self.language = self.model.language
+                log.info("Detected language '%s'; using it for the rest of the session.", self.language)
         path = out / "transcript.json"
         write_json_atomic(path, {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                  "language": self.language, "words": words})
         return path
 
     def _process(self, job: Job) -> None:
-        from .config import load_config
+        from .config import load_config, with_style
         from .render import render
 
         job.state = "processing"
@@ -738,6 +722,7 @@ class Worker(threading.Thread):
         tpath = self._transcribe(job, out)
         t1 = time.monotonic()
         cfg = load_config(self.s.cfg.source) if self.s.cfg.source else self.s.cfg  # pick up render tweaks
+        cfg = with_style(cfg, self.s.cfg.render.style)  # ...but keep the style the session started with
         res = render(self.s.session_id, cfg, force=True, workers=1, moments=[job.moment],
                      video=job.source, transcript_path=tpath, out_dir=self.s.cfg.paths.live_clips_dir)
         t2 = time.monotonic()

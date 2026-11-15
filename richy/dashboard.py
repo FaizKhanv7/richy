@@ -6,6 +6,8 @@ Three tabs over the clip folders:
   Rejected    data/rejected/                     Show in folder / Back to review
 Approve/Reject *move* the .mp4 (and its .json) into those folders; nothing is ever deleted.
 Regenerate re-renders the clip with the current config.yaml (reloaded on every click).
+Trim cuts the head/tail or sections out of the middle (the untrimmed render is kept in
+data/originals/ so trims can be redone or undone); Download saves the clip through the browser.
 
 A box at the top starts `clipper run <url>` or `clipper live <url>` in the background, so you
 don't need a second terminal; their output is kept in data/jobs/<id>.log and shown on the page.
@@ -33,7 +35,8 @@ from typing import Any, Optional
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
-from .config import Settings, load_config
+from .config import STYLES, Settings, load_config, with_style
+from .trim import original_path
 from .utils import RichyError, console, read_json, replace_with_retry, write_json_atomic
 
 log = logging.getLogger("richy.dashboard")
@@ -60,6 +63,12 @@ class Job:
         if rc is None:
             return "stopping" if self.stopping else "running"
         return "done" if rc == 0 else ("stopped" if self.stopping else f"failed (exit {rc})")
+
+
+def _clip_style(meta: dict[str, Any], default: str = "default") -> str:
+    """The style a clip was rendered in (what was asked for; a facecam clip without a cam fell back)."""
+    style = ((meta.get("signature") or {}).get("render") or {}).get("style")
+    return style if style in STYLES else default
 
 
 def _tail(path: Path, n: int = 14) -> list[str]:
@@ -116,6 +125,8 @@ def create_app(cfg: Settings) -> FastAPI:
         m = meta.get("moment") or {}
         vid, _, rank = mp4.stem.rpartition("_")
         mtime = int(mp4.stat().st_mtime)
+        trim = meta.get("trim") or {}
+        has_orig = original_path(cfg, mp4.stem).exists()
         return {
             "name": mp4.stem,
             "view": view,
@@ -130,6 +141,11 @@ def create_app(cfg: Settings) -> FastAPI:
             "path": str(mp4),
             "job": regen.get(mp4.stem) if view == "review" else None,
             "can_regenerate": "moment" in meta,
+            "style": _clip_style(meta),
+            "style_used": (meta.get("style") or {}).get("style") or _clip_style(meta),
+            "title": m.get("title"),
+            "trim": trim.get("keep") if has_orig else None,
+            "orig_url": f"/media/{view}/{mp4.name}?orig=1&v={mtime}" if has_orig else None,
             "live": mp4.parent == cfg.paths.live_clips_dir or "session_time" in m,
             "mtime": mtime,
         }
@@ -152,10 +168,70 @@ def create_app(cfg: Settings) -> FastAPI:
         }
 
     @app.get("/media/{view}/{filename}")
-    def media(view: str, filename: str) -> FileResponse:
-        path = clip_file(filename.removesuffix(".mp4"), view)
+    def media(view: str, filename: str, orig: bool = False) -> FileResponse:
+        name = filename.removesuffix(".mp4")
+        path = clip_file(name, view)
+        if orig and original_path(cfg, name).exists():  # untrimmed version, for the trim editor
+            path = original_path(cfg, name)
         # FileResponse handles Range requests, so the browser can seek.
         return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/clips/{name}/download")
+    def download(name: str, view: str = "review") -> FileResponse:
+        path = clip_file(name, view)
+        return FileResponse(path, media_type="video/mp4", filename=path.name,
+                            headers={"Cache-Control": "no-store"})
+
+    def _set_trim(side: Path, keep: list[list[float]] | None) -> None:
+        try:
+            meta = read_json(side) if side.exists() else {}
+        except (OSError, ValueError):
+            meta = {}
+        if keep:
+            meta["trim"] = {"keep": keep}
+        else:
+            meta.pop("trim", None)
+        write_json_atomic(side, meta)
+
+    @app.post("/api/clips/{name}/trim")
+    def trim_clip(name: str, view: str = "review", keep: list[list[float]] = Body(..., embed=True)) -> dict[str, Any]:
+        """Keep only these [start, end] ranges (seconds in the untrimmed clip). Runs in the background."""
+        path = clip_file(name, view)
+        if not keep or any(len(r) != 2 for r in keep):
+            raise HTTPException(400, "Send keep: [[start, end], ...]")
+        with lock:
+            if regen.get(name) in ("rendering", "trimming"):
+                raise HTTPException(409, "This clip is busy; wait for it to finish.")
+            regen[name] = "trimming"
+
+        def work() -> None:
+            from . import trim
+
+            try:
+                kept = trim.apply(path, name, keep, cfg)
+                _set_trim(path.with_suffix(".json"), kept)
+                regen.pop(name, None)
+            except Exception as e:
+                log.exception("Trimming %s failed", name)
+                regen[name] = f"error: {e}"
+
+        pool.submit(work)
+        return {"ok": True}
+
+    @app.post("/api/clips/{name}/untrim")
+    def untrim_clip(name: str, view: str = "review") -> dict[str, Any]:
+        from . import trim
+
+        path = clip_file(name, view)
+        if regen.get(name) in ("rendering", "trimming"):
+            raise HTTPException(409, "This clip is busy; wait for it to finish.")
+        try:
+            if not trim.restore(path, name, cfg):
+                raise HTTPException(400, "This clip isn't trimmed.")
+        except RichyError as e:
+            raise HTTPException(423, str(e)) from None
+        _set_trim(path.with_suffix(".json"), None)
+        return {"ok": True}
 
     def move(path: Path, dest: Path, extra: dict[str, Any] | None = None) -> Path:
         dest.mkdir(parents=True, exist_ok=True)
@@ -175,8 +251,8 @@ def create_app(cfg: Settings) -> FastAPI:
 
     def review_move(name: str, dest: Path) -> dict[str, Any]:
         path = clip_file(name, "review")
-        if regen.get(name) == "rendering":
-            raise HTTPException(409, "This clip is being regenerated; wait for it to finish.")
+        if regen.get(name) in ("rendering", "trimming"):
+            raise HTTPException(409, "This clip is busy; wait for it to finish.")
         # Remember where it came from so "Back to review" can put it back there.
         new = move(path, dest, {"review_dir": "live" if path.parent == cfg.paths.live_clips_dir else "vod"})
         regen.pop(name, None)
@@ -214,7 +290,9 @@ def create_app(cfg: Settings) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/clips/{name}/regenerate")
-    def regenerate(name: str) -> dict[str, Any]:
+    def regenerate(name: str, style: Optional[str] = Body(None, embed=True)) -> dict[str, Any]:
+        if style is not None and style not in STYLES:
+            raise HTTPException(400, f"style must be one of: {', '.join(STYLES)}")
         path = clip_file(name, "review")
         side = path.with_suffix(".json")
         try:
@@ -223,18 +301,21 @@ def create_app(cfg: Settings) -> FastAPI:
         except (OSError, ValueError, KeyError):
             raise HTTPException(400, "This clip has no sidecar .json, so its source moment is unknown.") from None
         with lock:
-            if regen.get(name) == "rendering":
-                raise HTTPException(409, "Already regenerating.")
+            if regen.get(name) in ("rendering", "trimming"):
+                raise HTTPException(409, "This clip is busy; wait for it to finish.")
             regen[name] = "rendering"
 
         def work() -> None:
             try:
                 fresh = load_config(cfg.source) if cfg.source else cfg  # pick up config.yaml edits
+                # Keep the style the clip was made in, unless the page asked for another one.
+                fresh = with_style(fresh, style or _clip_style(meta, fresh.render.style))
                 from .render import render  # imported lazily: keeps dashboard startup fast
 
                 # The sidecar says where the clip came from (data/raw for VODs, the saved
                 # buffer snippet for live clips), so both kinds regenerate the same way.
                 src, tr = meta.get("source"), meta.get("transcript_path")
+                keep = (meta.get("trim") or {}).get("keep")
                 result = render(video_id, fresh, force=True, moments=[moment],
                                 video=Path(src) if src else None,
                                 transcript_path=Path(tr) if tr else None,
@@ -242,6 +323,11 @@ def create_app(cfg: Settings) -> FastAPI:
                 if result and result[0].status == "failed":
                     regen[name] = f"error: {result[0].error}"
                 else:
+                    from . import trim
+
+                    trim.forget(name, fresh)  # the old backup is the old render
+                    if keep:  # re-apply the user's trim to the fresh render
+                        _set_trim(path.with_suffix(".json"), trim.apply(path, name, keep, fresh))
                     regen.pop(name, None)
             except Exception as e:  # report anything to the page instead of losing it in a thread
                 log.exception("Regenerating %s failed", name)
@@ -279,13 +365,26 @@ def create_app(cfg: Settings) -> FastAPI:
         return {"jobs": out}
 
     @app.post("/api/jobs")
-    def start_job(url: str = Body(...), kind: str = Body("run"), top: Optional[int] = Body(None)) -> dict[str, Any]:
+    def start_job(url: str = Body(...), kind: str = Body("run"), top: Optional[int] = Body(None),
+                  start: Optional[str] = Body(None), end: Optional[str] = Body(None),
+                  style: Optional[str] = Body(None)) -> dict[str, Any]:
         url = url.strip()
+        if style is not None and style not in STYLES:
+            raise HTTPException(400, f"style must be one of: {', '.join(STYLES)}")
         if not URL_RE.fullmatch(url):
             raise HTTPException(400, "Paste a full http(s) link.")
-        if kind not in ("run", "live"):
-            raise HTTPException(400, "kind must be 'run' or 'live'")
-        if any(j.url == url and j.proc.poll() is None for j in jobs.values()):
+        if kind not in ("run", "live", "clip"):
+            raise HTTPException(400, "kind must be 'run', 'live' or 'clip'")
+        if kind == "clip":
+            from .manual import ManualClipError, parse_time
+
+            try:
+                t0, t1 = parse_time(start or ""), parse_time(end or "")
+            except ManualClipError as e:
+                raise HTTPException(400, str(e)) from None
+            if t1 <= t0:
+                raise HTTPException(400, "The end time must be after the start time.")
+        elif any(j.url == url and j.kind == kind and j.proc.poll() is None for j in jobs.values()):
             raise HTTPException(409, "That link is already running.")
         jobs_dir.mkdir(parents=True, exist_ok=True)
         job_id = time.strftime("%Y%m%d_%H%M%S") + f"_{kind}"
@@ -293,8 +392,12 @@ def create_app(cfg: Settings) -> FastAPI:
         if cfg.source:
             cmd += ["-c", str(cfg.source)]
         cmd += [kind, url]
+        if kind == "clip":
+            cmd += [str(start).strip(), str(end).strip()]
         if kind == "run" and top:
             cmd += ["--top", str(int(top))]
+        if style:
+            cmd += ["--style", style]
         log_path = jobs_dir / f"{job_id}.log"
         env = {**os.environ, "COLUMNS": "140", "PYTHONUNBUFFERED": "1",
                "RICHY_STOP_FILE": str(log_path.with_suffix(".stop"))}

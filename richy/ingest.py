@@ -25,6 +25,7 @@ from .utils import (
     RichyError,
     ffprobe,
     make_progress,
+    read_json,
     require_binary,
     safe_id,
     write_json_atomic,
@@ -239,15 +240,21 @@ def ingest(url: str, cfg: Settings, force: bool = False) -> IngestResult:
 
             if video_path.exists() and meta_path.exists() and not force:
                 log.info("Already downloaded: %s (use --force to re-download)", video_path)
-                return IngestResult(video_id, video_path, meta_path, skipped=True)
-            if force:
-                video_path.unlink(missing_ok=True)
-                meta_path.unlink(missing_ok=True)
+                skipped = True
+            else:
+                skipped = False
+            if not skipped:
+                if force:
+                    video_path.unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
+                try:
+                    result = ydl.process_ie_result(info, download=True)
+                except (DownloadError, ExtractorError) as e:
+                    raise _explain(e, url) from None
 
-            try:
-                result = ydl.process_ie_result(info, download=True)
-            except (DownloadError, ExtractorError) as e:
-                raise _explain(e, url) from None
+    if skipped:  # outside the progress display: chat download shows its own
+        _maybe_chat(video_id, read_json(meta_path), cfg, force=False)
+        return IngestResult(video_id, video_path, meta_path, skipped=True)
 
     downloaded = _downloaded_file(result or info, raw_dir)
     if downloaded is None:
@@ -258,7 +265,17 @@ def ingest(url: str, cfg: Settings, force: bool = False) -> IngestResult:
     meta = _build_metadata(video_id, url, result or info, video_path)
     write_json_atomic(meta_path, meta)
     log.info("Saved %s (%.0f s, %sx%s)", video_path, meta["duration"] or 0, meta.get("width"), meta.get("height"))
+    _maybe_chat(video_id, meta, cfg, force=force)
     return IngestResult(video_id, video_path, meta_path)
+
+
+def _maybe_chat(video_id: str, meta: dict[str, Any], cfg: Settings, force: bool) -> None:
+    """Chat replay is the best highlight signal for ended streams (see chat.py)."""
+    if not cfg.ingest.chat:
+        return
+    from .chat import fetch_chat
+
+    fetch_chat(video_id, meta, cfg, force=force)
 
 
 def _build_metadata(video_id: str, url: str, info: dict[str, Any], video_path: Path) -> dict[str, Any]:

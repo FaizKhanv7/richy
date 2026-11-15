@@ -6,7 +6,7 @@ Inputs:
     data/raw/<id>.chat.json           optional chat log: [{"timestamp": <seconds from video start>, "message": "..."}]
 Outputs:
     data/transcripts/<id>_moments.json   ranked clips: start/end/peak/score/reason
-    data/transcripts/<id>.detect/        caches: energy.json, llm_cache.json, signals.json (per-second curves)
+    data/transcripts/<id>.detect/        caches: energy.json, llm_cache.json, rerank_cache.json, signals.json
 
 How it works. Every signal becomes a per-second curve in [0, 1]:
   * energy  loudness (dB) per second, z-scored against a rolling baseline, so a spike means
@@ -14,11 +14,17 @@ How it works. Every signal becomes a per-second curve in [0, 1]:
   * llm     30 s transcript windows (sliding, overlapping) scored 0-10 by a Groq LLM for how funny,
             shocking or hype they are. The model also names the peak second. Each window adds a
             bump at that peak on top of a lower plateau over the whole window.
-  * chat    messages per second, smoothed and z-scored like energy (only if a chat log exists).
+  * chat    messages per second (reactions like KEKW/LMAO/"clip it" weighted extra), shifted back
+            by chat_delay_seconds because chat reacts late, smoothed and z-scored like energy
+            (only if a chat replay exists; ingest downloads it, see chat.py).
 The combined curve is a weighted average of the available signals (weights renormalized when a
 signal is missing). Peaks are picked greedily from the top; any candidate whose clip window would
 overlap an already-picked clip is merged into it (suppressed). Each peak becomes a clip of
 [peak - pre_seconds, peak + post_seconds].
+
+Rerank: the top candidates (top_n x candidates_factor) then go through a second LLM pass that
+sees them side by side with a minute of transcript, the chat digest and loudness spikes, scores
+each as a standalone short and picks clean start/end points. Finally, edges snap to pauses.
 """
 
 from __future__ import annotations
@@ -44,7 +50,7 @@ import numpy as np
 from pydantic import BaseModel, ValidationError
 
 from .config import DetectConfig, LLMConfig, Settings
-from .utils import RichyError, make_progress, media_duration, read_json, require_binary, write_json_atomic
+from .utils import RichyError, get_env, make_progress, media_duration, read_json, require_binary, write_json_atomic
 
 log = logging.getLogger("richy.detect")
 
@@ -184,7 +190,36 @@ def _energy(p: _Paths, duration: float | None, quiet: bool = False) -> np.ndarra
 
 # --------------------------------------------------------------------------- signal 3: chat
 
-def _load_chat(path: Path, duration: float) -> np.ndarray | None:
+@dataclass
+class _Chat:
+    ts: np.ndarray        # seconds from video start, sorted
+    msgs: list[str]       # same order as ts
+    weight: np.ndarray    # per-message weight: 1 + boost for reactions (+ more for "clip it")
+
+
+# Messages that are a *reaction* to something (laughing, hype, shock, "clip it") say much more
+# than ordinary chatter, so they count extra.
+_REACTION_RE = re.compile(
+    r"\b(kek\w*|lul\w*|omegalul|lmf?ao+|lo+l|ha(ha)+h?|xd+|pog\w*|monka\w*|wtf+|omg+|no+\s*way|holy|"
+    r"bro+|w+|l+|sheesh|insane|icant|aware|deadass|nah+|what+|huh+|wait+|yoo+|let'?s\s*go+|gg+|ez+)\b",
+    re.I)
+_CLIP_RE = re.compile(r"\bclip(ped|\s*it|\s*that|\s*this)?\b", re.I)
+_EMOJI_REACT = ("💀", "😂", "🤣", "😭", "😱", "🔥", "😳", "❓", "‼")
+
+
+def _reaction_weight(msg: str, boost: float) -> float:
+    m = msg.strip()
+    if not m:
+        return 1.0
+    if _CLIP_RE.search(m):
+        return 1.0 + 2 * boost
+    if (_REACTION_RE.search(m) or set(m) <= set("?!.") or any(e in m for e in _EMOJI_REACT)
+            or (len(m) >= 4 and m.isupper())):
+        return 1.0 + boost
+    return 1.0
+
+
+def _load_chat(path: Path, duration: float, boost: float = 0.0) -> _Chat | None:
     if not path.exists():
         return None
     try:
@@ -193,20 +228,22 @@ def _load_chat(path: Path, duration: float) -> np.ndarray | None:
         raise DetectError(f"Could not read chat log {path}: {e}") from None
     if isinstance(data, dict):
         data = data.get("messages") or data.get("comments") or []
-    ts: list[float] = []
+    rows: list[tuple[float, str]] = []
     for item in data:
         try:
             if isinstance(item, dict):
                 v = item.get("timestamp", item.get("time", item.get("offset")))
+                msg = str(item.get("message") or item.get("text") or "")
             else:
-                v = item[0]
-            ts.append(float(v))
+                v, msg = item[0], str(item[1]) if len(item) > 1 else ""
+            rows.append((float(v), msg))
         except (TypeError, ValueError, IndexError, KeyError):
             continue
-    arr = np.asarray(ts, dtype=np.float64)
-    if arr.size == 0:
+    if not rows:
         log.warning("Chat log %s has no usable messages; skipping chat signal.", path.name)
         return None
+    rows.sort(key=lambda r: r[0])
+    arr = np.asarray([r[0] for r in rows], dtype=np.float64)
     inside = (arr >= 0) & (arr <= duration + 1)
     if inside.mean() < 0.5:
         raise DetectError(
@@ -215,7 +252,29 @@ def _load_chat(path: Path, duration: float) -> np.ndarray | None:
         )
     if not inside.all():
         log.warning("Ignoring %d chat message(s) outside the video's time range.", int((~inside).sum()))
-    return arr[inside]
+    msgs = [r[1] for r, ok in zip(rows, inside) if ok]
+    return _Chat(arr[inside], msgs, np.asarray([_reaction_weight(m, boost) for m in msgs], dtype=np.float64))
+
+
+def _chat_digest(chat: _Chat, start: float, end: float, delay: float, bucket: float = 5.0,
+                 per_bucket: int = 6) -> list[str]:
+    """Readable summary of chat in [start, end] (+delay, since chat lags), for the rerank prompt:
+    one line per 5 s bucket with the message count and the most repeated messages."""
+    from collections import Counter
+
+    if np.searchsorted(chat.ts, end + delay) <= np.searchsorted(chat.ts, start + delay):
+        return []
+    lines = []
+    t = start
+    while t < end:
+        a = int(np.searchsorted(chat.ts, t + delay))
+        b = int(np.searchsorted(chat.ts, t + bucket + delay))
+        if b > a:
+            c = Counter(" ".join(chat.msgs[k].split())[:40].lower() for k in range(a, b) if chat.msgs[k].strip())
+            top = ", ".join(f"{m} x{n}" if n > 1 else m for m, n in c.most_common(per_bucket))
+            lines.append(f"[{t:.0f}] {b - a} msgs: {top}")
+        t += bucket
+    return lines
 
 
 # --------------------------------------------------------------------------- signal 2: LLM
@@ -368,7 +427,7 @@ _limiter = _RateLimiter()  # shared: the prefetch thread and detect use the same
 
 class _LLMScorer:
     def __init__(self, lc: LLMConfig, meta: dict[str, Any]) -> None:
-        key = os.environ.get(lc.api_key_env)
+        key = get_env(lc.api_key_env)
         if not key:
             raise DetectError(
                 f"Transcript scoring needs a Groq API key in ${lc.api_key_env}. Get one at "
@@ -387,17 +446,20 @@ class _LLMScorer:
         self._lock = threading.Lock()
 
     def _request(self, payload: str) -> str:
+        return self.request(_SYSTEM_PROMPT, payload, _RESPONSE_SCHEMA)
+
+    def request(self, system: str, payload: str, schema: dict[str, Any]) -> str:
         import groq
 
         kwargs: dict[str, Any] = {
             "model": self.lc.model,
-            "messages": [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": payload}],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": payload}],
             "temperature": self.lc.temperature,
         }
         if self.lc.reasoning_effort and "gpt-oss" in self.lc.model:
             kwargs["reasoning_effort"] = self.lc.reasoning_effort
         # Rough token estimate (prompt chars/3.5 + per-window output + reasoning) for pacing.
-        need = int((len(_SYSTEM_PROMPT) + len(payload)) / 3.5) + 60 * payload.count('"id"') + 300
+        need = int((len(system) + len(payload)) / 3.5) + 80 * payload.count('"id"') + 300
 
         def call(response_format: dict[str, Any]) -> Any:
             _limiter.wait_for(need)
@@ -408,8 +470,14 @@ class _LLMScorer:
         try:
             if self.structured:
                 try:
-                    resp = call(_RESPONSE_SCHEMA)
+                    resp = call(schema)
                 except groq.BadRequestError as e:
+                    if "json_validate_failed" in str(e):
+                        # The model's output didn't match the strict schema this time (it happens
+                        # with longer, harder prompts); retry this one request in plain JSON mode.
+                        log.debug("Strict JSON output failed validation; retrying in JSON mode.")
+                        resp = call({"type": "json_object"})
+                        return resp.choices[0].message.content or ""
                     if "json_schema" not in str(e) and "response_format" not in str(e):
                         raise
                     log.warning("Model %s rejected strict JSON schema; falling back to JSON mode.", self.lc.model)
@@ -535,12 +603,199 @@ def _llm_scores(
     return results
 
 
+# --------------------------------------------------------------------------- rerank (second LLM pass)
+
+RERANK_VERSION = 2
+
+_RERANK_PROMPT = """You are a senior short-form video editor. You choose which moments from a long stream or video become TikTok / YouTube Shorts / Reels clips.
+
+You get several CANDIDATE moments from the same video. For each you see the transcript around it ([N] = seconds from the start of the video), what the live chat was typing at the time (chat lags a few seconds behind the stream and is already aligned for you), and loudness spikes. Chat is the audience: a burst of laughing emotes (KEKW, LUL, LMAO, 💀), "???", "W"/"L", or "clip it" means something really happened, even if the transcript alone looks dull. Audio-only spikes can just be music or sound effects.
+
+Judge each candidate as a STANDALONE short that strangers will watch with no context:
+- Is there a clear payoff (joke punchline, fail, rage, shock, big play, wild statement, wholesome moment) inside it?
+- Does it make sense without having watched the stream? Does it hook in the first 3 seconds?
+- Penalize: routine gameplay talk, reading chat/donations, sponsor reads, menus, "be right back", setups with no payoff, moments that only work with earlier context.
+
+Compare the candidates against each other: be strict and spread your scores. Typical streams have only a few real 8+ moments.
+0-2 nothing happens | 3-4 mild, needs context | 5-6 decent clip | 7-8 strong, most viewers react | 9-10 exceptional, likely viral
+
+For EACH candidate return:
+- id
+- score: integer 0-10
+- category: "funny", "shocking", "hype", "wholesome" or "none"
+- start: second where the clip should begin (just before the setup, so the payoff makes sense; not mid-sentence)
+- end: second where it should end (right after the payoff and the immediate reaction; don't let it drag)
+  Aim for 20-40 seconds: tight clips perform best. Go longer only when the setup truly needs it. Hard limits: {min_len}-{max_len} seconds, inside the shown transcript range.
+- title: a punchy 3-8 word title for the short
+- reason: ONE line (max 20 words) saying concretely what happens and why it works
+
+Return JSON only: {{"results": [{{"id": ..., "score": ..., "category": ..., "start": ..., "end": ..., "title": ..., "reason": ...}}, ...]}}"""
+
+_RERANK_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "rerank",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "score": {"type": "integer"},
+                            "category": {"type": "string",
+                                         "enum": ["funny", "shocking", "hype", "wholesome", "none"]},
+                            "start": {"type": "number"},
+                            "end": {"type": "number"},
+                            "title": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["id", "score", "category", "start", "end", "title", "reason"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["results"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+class _RerankItem(BaseModel):
+    id: int
+    score: float
+    category: str = "none"
+    start: float
+    end: float
+    title: str = ""
+    reason: str = ""
+
+
+def _transcript_text(words: list[dict[str, Any]], word_starts: list[float], start: float, end: float) -> str:
+    lo, hi = bisect.bisect_left(word_starts, start), bisect.bisect_left(word_starts, end)
+    parts: list[str] = []
+    next_marker = -1.0
+    for w in words[lo:hi]:
+        if w["start"] >= next_marker:
+            parts.append(f"[{w['start']:.0f}]")
+            next_marker = w["start"] + 5
+        parts.append(w["word"])
+    return " ".join(parts) or "(no speech)"
+
+
+def _rerank(candidates: list[dict[str, Any]], words: list[dict[str, Any]], chat: _Chat | None,
+            loud: list[tuple[int, float]], dc: DetectConfig, meta: dict[str, Any], cache_path: Path,
+            duration: float) -> dict[int, dict[str, Any]]:
+    """LLM verdict per candidate index: {score, category, start, end, title, reason}. Cached."""
+    rr, lc = dc.rerank, dc.llm
+    word_starts = [w["start"] for w in words]
+    items: list[tuple[int, dict[str, Any], str]] = []
+    for i, c in enumerate(candidates):
+        peak = c["peak"]
+        a, b = max(0.0, peak - rr.context_before_seconds), min(duration, peak + rr.context_after_seconds)
+        entry: dict[str, Any] = {"id": i, "range": [round(a), round(b)], "signal_peak": round(peak),
+                                 "transcript": _transcript_text(words, word_starts, a, b)}
+        if chat is not None:
+            entry["chat"] = _chat_digest(chat, a, b, dc.chat_delay_seconds) or ["(chat quiet)"]
+        spikes = [f"[{t}] +{db:.0f} dB" for t, db in loud if a <= t <= b]
+        if spikes:
+            entry["loud"] = spikes[:6]
+        key_src = json.dumps({k: v for k, v in entry.items() if k != "id"}, sort_keys=True, ensure_ascii=False)
+        key = hashlib.sha256(f"{RERANK_VERSION}|{lc.model}|{rr.min_clip_seconds}|{rr.max_clip_seconds}|{key_src}"
+                             .encode("utf-8")).hexdigest()[:24]
+        items.append((i, entry, key))
+
+    cache: dict[str, Any] = {}
+    if cache_path.exists():
+        try:
+            cache = read_json(cache_path)
+        except (OSError, ValueError):
+            cache = {}
+    out: dict[int, dict[str, Any]] = {i: cache[k] for i, _, k in items if k in cache}
+    todo = [(i, e, k) for i, e, k in items if i not in out]
+    log.info("Reranking %d candidate(s) with %s (%d cached).", len(items), lc.model, len(items) - len(todo))
+    if not todo:
+        return out
+
+    scorer = _LLMScorer(lc, meta)
+    system = _RERANK_PROMPT.format(min_len=int(rr.min_clip_seconds), max_len=int(rr.max_clip_seconds))
+    batches = [todo[k:k + rr.batch_size] for k in range(0, len(todo), rr.batch_size)]
+
+    def run(batch: list[tuple[int, dict[str, Any], str]]) -> list[tuple[int, str, dict[str, Any]]]:
+        payload = json.dumps({"video": scorer.context, "candidates": [e for _, e, _ in batch]}, ensure_ascii=False)
+        content = scorer.request(system, payload, _RERANK_SCHEMA)
+        try:
+            raw = json.loads(content).get("results", [])
+        except (ValueError, AttributeError):
+            raw = []
+        got = []
+        by_id = {i: (e, k) for i, e, k in batch}
+        for r in raw if isinstance(raw, list) else []:
+            try:
+                it = _RerankItem.model_validate(r)
+            except ValidationError:
+                continue
+            if it.id not in by_id:
+                continue
+            e, k = by_id[it.id]
+            a, b = e["range"]
+            s, t = sorted((max(a, it.start), min(b, it.end)))
+            got.append((it.id, k, {
+                "score": max(0.0, min(10.0, float(it.score))),
+                "category": it.category if it.category in ("funny", "shocking", "hype", "wholesome") else "none",
+                "start": round(s, 2), "end": round(t, 2),
+                "title": " ".join(it.title.split())[:80],
+                "reason": " ".join(it.reason.split())[:200],
+            }))
+        return got
+
+    with make_progress() as progress, ThreadPoolExecutor(lc.concurrency) as pool:
+        task = progress.add_task("Reranking candidates with LLM", total=len(todo))
+        futures = {pool.submit(run, b): b for b in batches}
+        for fut in as_completed(futures):
+            try:
+                for i, k, v in fut.result():
+                    out[i] = v
+                    cache[k] = v
+            except DetectError as e:
+                log.warning("Rerank batch failed (%s); those candidates keep their signal score.", e)
+            write_json_atomic(cache_path, cache)
+            progress.advance(task, len(futures[fut]))
+    return out
+
+
+def _snap(t: float, words: list[dict[str, Any]], word_starts: list[float], kind: str, radius: float) -> float:
+    """Move a clip edge to the nearest pause (gap between words) within +/- radius seconds.
+    kind='start' lands just before a word that follows a pause; 'end' just after a word that
+    precedes one. Stays put if there's no speech nearby (nothing to cut mid-sentence)."""
+    lo = max(0, bisect.bisect_left(word_starts, t - radius) - 1)
+    hi = min(len(words), bisect.bisect_right(word_starts, t + radius) + 1)
+    best, best_cost = t, float("inf")
+    for k in range(lo, hi):
+        prev_end = words[k - 1]["end"] if k > 0 else -1e9
+        gap = words[k]["start"] - prev_end
+        if gap < 0.35:
+            continue
+        cand = words[k]["start"] - min(0.25, gap / 2) if kind == "start" else prev_end + min(0.4, gap / 2)
+        if abs(cand - t) > radius:
+            continue
+        cost = abs(cand - t) - min(gap, 2.0)  # prefer longer pauses, then closer ones
+        if cost < best_cost:
+            best, best_cost = cand, cost
+    return best
+
+
 # --------------------------------------------------------------------------- combine
 
 def _signature(dc: DetectConfig, chat_present: bool, transcript_id: Any) -> dict[str, Any]:
     d = dc.model_dump(mode="json")
     d["llm"] = {k: d["llm"][k] for k in ("enabled", "model", "window_seconds", "stride_seconds", "min_words")}
     d["prompt_version"] = PROMPT_VERSION
+    d["rerank_version"] = RERANK_VERSION
     d["chat_present"] = chat_present
     d["transcript"] = transcript_id
     return d
@@ -579,18 +834,26 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
     energy = _moving_max(np.clip(e_z / (2 * dc.energy_spike_z), 0, 1), 1)
     energy_above_db = db - e_mean
 
-    # --- chat
+    # --- chat: reaction-weighted message rate, shifted back because chat reacts late
     chat_sig = chat_ratio = chat_z = None
-    chat_ts = _load_chat(p.chat, duration)
-    if chat_ts is not None:
-        counts = np.bincount(np.minimum(chat_ts.astype(int), n - 1), minlength=n).astype(np.float64)
+    chat = _load_chat(p.chat, duration, dc.chat_reaction_boost)
+    if chat is not None:
+        counts = np.bincount(np.minimum(chat.ts.astype(int), n - 1), weights=chat.weight, minlength=n)
+        shift = int(round(dc.chat_delay_seconds))
+        if shift:
+            counts = np.concatenate([counts[shift:], np.zeros(shift)])
         rate = _moving_average(counts, int(dc.chat_smooth_seconds))
         chat_z, c_mean = _rolling_z(rate, dc.chat_baseline_seconds, min_std=0.2)
-        chat_sig = np.clip(chat_z / (2 * dc.chat_spike_z), 0, 1)
         chat_ratio = rate / np.maximum(c_mean, 0.05)
-        log.info("Chat log: %d messages (%.2f msg/s average).", len(chat_ts), len(chat_ts) / duration)
+        # z-score finds bursts; the ratio keeps big bursts in an already-busy chat from being
+        # under-rated (their z is diluted by a noisy baseline).
+        burst = np.clip((chat_ratio - 1) / 4, 0, 1)
+        chat_sig = _moving_max(np.maximum(np.clip(chat_z / (2 * dc.chat_spike_z), 0, 1), burst * 0.8), 1)
+        n_react = int((chat.weight > 1).sum())
+        log.info("Chat log: %d messages (%.2f msg/s average, %d reactions).",
+                 len(chat.ts), len(chat.ts) / duration, n_react)
     else:
-        log.info("No chat log at %s; skipping chat signal.", p.chat.name)
+        log.info("No chat replay at %s; ranking by transcript + audio only.", p.chat.name)
 
     # --- llm
     llm = np.zeros(n)
@@ -629,12 +892,17 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
         "combined": [round(float(x), 3) for x in smooth],
     })
 
-    # --- pick peaks, merging any whose clip windows overlap into the strongest one
+    # --- pick candidate peaks, merging any whose clip windows overlap into the strongest one.
+    # With rerank on we take extra candidates (and a lower floor) and let the LLM choose.
+    rr = dc.rerank
+    use_rerank = rr.enabled and dc.llm.enabled and transcript is not None and bool(transcript.get("words"))
+    n_cand = int(math.ceil(dc.top_n * rr.candidates_factor)) if use_rerank else dc.top_n
+    floor = dc.min_score * (0.5 if use_rerank else 1.0)
     span = dc.pre_seconds + dc.post_seconds
     suppressed = np.zeros(n, dtype=bool)
     peaks: list[int] = []
     for t in np.argsort(-smooth, kind="stable"):
-        if len(peaks) >= dc.top_n or smooth[t] * 10 < dc.min_score:
+        if len(peaks) >= n_cand or smooth[t] * 10 < floor:
             break
         if suppressed[t]:
             continue
@@ -643,8 +911,8 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
 
     words = (transcript or {}).get("words", [])
     word_starts = [w["start"] for w in words]
-    moments = []
-    for rank, t in enumerate(peaks, 1):
+    candidates = []
+    for t in peaks:
         start, end = t - dc.pre_seconds, t + dc.post_seconds
         if start < 0:
             start, end = 0.0, min(duration, end - start)
@@ -660,15 +928,9 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
             reasons.append(f"audio spike +{spike_db:.1f} dB over baseline")
         if chat_z is not None and float(chat_z[lo:hi].max()) >= dc.chat_spike_z:
             reasons.append(f"chat {float(chat_ratio[lo:hi].max()):.1f}x usual rate")
-
-        a, b = bisect.bisect_left(word_starts, start), bisect.bisect_left(word_starts, end)
-        moments.append({
-            "rank": rank,
-            "start": round(start, 2),
-            "end": round(end, 2),
-            "peak": float(t),
-            "duration": round(end - start, 2),
-            "score": round(float(smooth[t]) * 10, 2),
+        candidates.append({
+            "start": float(start), "end": float(end), "peak": float(t),
+            "signal_score": round(float(smooth[t]) * 10, 2),
             "signals": {
                 "llm": round(float(llm[t]) * 10, 2) if curves["llm"] is not None else None,
                 "energy": round(float(energy[t]) * 10, 2),
@@ -676,8 +938,79 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
             },
             "category": r["category"] if r else "none",
             "reason": "; ".join(reasons) or "loudness/chat peak",
+            "signal_reasons": reasons[1:] if r and r.get("reason") else reasons,
             "llm_window": [windows[owner].start, windows[owner].end] if owner >= 0 else None,
             "audio_above_baseline_db": round(spike_db, 1),
+            "title": None,
+            "rerank": None,
+        })
+
+    # --- rerank: the LLM compares candidates with transcript + chat + loudness context
+    if use_rerank and candidates:
+        loud_t = np.where(e_z >= dc.energy_spike_z)[0]
+        loud = [(int(t), float(energy_above_db[t])) for t in loud_t]
+        try:
+            verdicts = _rerank(candidates, words, chat, loud, dc, meta, p.cache / "rerank_cache.json", duration)
+        except DetectError as e:
+            log.warning("Rerank skipped (%s); using signal scores only.", e)
+            verdicts = {}
+        for i, c in enumerate(candidates):
+            v = verdicts.get(i)
+            if not v:
+                c["score"] = c["signal_score"]
+                continue
+            c["rerank"] = v["score"]
+            c["score"] = round(rr.weight * v["score"] + (1 - rr.weight) * c["signal_score"], 2)
+            c["category"] = v["category"] if v["category"] != "none" else c["category"]
+            c["title"] = v["title"] or None
+            if v["reason"]:
+                c["reason"] = "; ".join([v["reason"], *c["signal_reasons"]])
+            s, e = v["start"], v["end"]
+            if rr.min_clip_seconds - 1 <= e - s <= rr.max_clip_seconds + 1:
+                c["start"], c["end"] = s, e
+                if not s <= c["peak"] <= e:  # keep the punch zoom inside the clip
+                    c["peak"] = min(max(c["peak"], s + 1), e - 1)
+        candidates.sort(key=lambda c: -c["score"])
+    else:
+        for c in candidates:
+            c["score"] = c["signal_score"]
+
+    # Rerank may move clips; drop any that now overlap a better one, then apply the floor.
+    chosen: list[dict[str, Any]] = []
+    for c in candidates:
+        if len(chosen) >= dc.top_n:
+            break
+        if c["score"] < dc.min_score:
+            continue
+        if any(c["start"] < o["end"] - 3 and o["start"] < c["end"] - 3 for o in chosen):
+            continue
+        chosen.append(c)
+
+    moments = []
+    for rank, c in enumerate(chosen, 1):
+        start, end = c["start"], c["end"]
+        if dc.snap_to_pauses and words:
+            start = max(0.0, _snap(start, words, word_starts, "start", 2.5))
+            end = min(duration, _snap(end, words, word_starts, "end", 2.5))
+            if end - start < 5:
+                start, end = c["start"], c["end"]
+        peak = min(max(c["peak"], start), end)
+        a, b = bisect.bisect_left(word_starts, start), bisect.bisect_left(word_starts, end)
+        moments.append({
+            "rank": rank,
+            "start": round(start, 2),
+            "end": round(end, 2),
+            "peak": float(peak),
+            "duration": round(end - start, 2),
+            "score": round(c["score"], 2),
+            "signal_score": c["signal_score"],
+            "rerank": c["rerank"],
+            "signals": c["signals"],
+            "category": c["category"],
+            "title": c["title"],
+            "reason": c["reason"],
+            "llm_window": c["llm_window"],
+            "audio_above_baseline_db": c["audio_above_baseline_db"],
             "text": " ".join(w["word"] for w in words[a:b]),
         })
 
@@ -695,7 +1028,7 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
     if len(moments) < dc.top_n:
         log.warning("Only %d moment(s) scored at least detect.min_score=%.1f (best: %.1f). "
                     "Lower min_score in config.yaml to include weaker moments.",
-                    len(moments), dc.min_score, float(smooth.max()) * 10 if n else 0.0)
+                    len(moments), dc.min_score, max((c["score"] for c in candidates), default=0.0))
     return DetectResult(video_id, p.out, moments)
 
 
@@ -742,7 +1075,7 @@ class Prefetch(threading.Thread):
             return  # detect output exists; detect will decide whether it's up to date
         p.cache.mkdir(parents=True, exist_ok=True)
         _energy(p, media_duration(p.video), quiet=True)
-        if not lc.enabled or not os.environ.get(lc.api_key_env):
+        if not lc.enabled or not get_env(lc.api_key_env):
             return
         meta = read_json(p.meta) if p.meta.exists() else {}
         work = self.cfg.paths.transcripts_dir / f"{self.video_id}.work"

@@ -42,9 +42,28 @@ def _norm(text: str) -> str:
     return re.sub(r"[^\w']+", "", text.lower()).replace("'", "")
 
 
-def pick_pops(words: list[dict[str, Any]], ec: EmojiConfig, duration: float) -> list[Pop]:
-    """Walk the clip's words in order; the first (longest) matching trigger at each word wins,
-    subject to max_per_clip and min_gap_seconds."""
+# Emoji used to fill in when trigger words alone give too few pop-ups, by the clip's category.
+_CATEGORY_FILL = {
+    "funny": ["laugh", "skull", "laugh", "eyes"],
+    "hype": ["fire", "win", "fire", "shock"],
+    "shocking": ["shock", "eyes", "skull", "shock"],
+    "wholesome": ["love", "clap", "love", "hundred"],
+}
+_DEFAULT_FILL = ["fire", "laugh", "shock", "hundred", "eyes"]
+_FALLBACK_EMOJI = {"laugh": "😂", "skull": "💀", "eyes": "👀", "fire": "🔥", "win": "🏆", "shock": "😱",
+                   "love": "❤️", "clap": "👏", "hundred": "💯", "think": "🤔"}
+
+
+def _trigger(ec: EmojiConfig, name: str) -> EmojiTrigger:
+    return ec.triggers.get(name) or EmojiTrigger(emoji=_FALLBACK_EMOJI.get(name, "🔥"), words=[])
+
+
+def pick_pops(words: list[dict[str, Any]], ec: EmojiConfig, duration: float,
+              category: str | None = None) -> list[Pop]:
+    """1) Trigger words: walk the clip's words in order; the longest matching phrase at each word
+    wins. 2) If that gives fewer than min_per_clip, fill in on emphatic words (ending in ! or ?,
+    ALL CAPS, or right after a pause) with emoji that fit the clip's category. Always subject to
+    max_per_clip and min_gap_seconds."""
     if not ec.enabled or ec.max_per_clip == 0 or not words:
         return []
     phrases = sorted(
@@ -55,17 +74,57 @@ def pick_pops(words: list[dict[str, Any]], ec: EmojiConfig, duration: float) -> 
     tokens = [_norm(w["word"]) for w in words]
     pops: list[Pop] = []
     last = -1e9
+    recent: list[str] = []
     for i, w in enumerate(words):
         t = float(w["start"])
         if t < 0.3 or t > duration - 0.5 or t - last < ec.min_gap_seconds:
             continue
         for phrase, name, trig in phrases:
             if phrase and tuple(tokens[i:i + len(phrase)]) == phrase:
+                if name in recent[-1:]:  # same emoji twice in a row looks repetitive; keep looking
+                    continue
                 pops.append(Pop(max(0.0, t - 0.05), name, trig, w["word"]))
+                recent.append(name)
                 last = t
                 break
         if len(pops) >= ec.max_per_clip:
             break
+
+    want = min(ec.min_per_clip, ec.max_per_clip)
+    if len(pops) < want:
+        cands: list[tuple[float, float, int, str]] = []  # (priority, time, word index, emoji name)
+        for i, w in enumerate(words):
+            t = float(w["start"])
+            if t < 0.3 or t > duration - 0.8:
+                continue
+            raw = w["word"].strip()
+            letters = re.sub(r"[^A-Za-z]", "", raw)
+            gap = t - float(words[i - 1]["end"]) if i else 1.0
+            prio, name = 0.0, None
+            if raw.endswith("!"):
+                prio, name = 3.0, None
+            elif raw.endswith("?"):
+                prio, name = 2.5, "think"
+            elif len(letters) >= 3 and letters.isupper():
+                prio = 2.0
+            elif gap >= 0.6 and len(letters) >= 3:
+                prio = 1.0
+            elif len(letters) >= 7:
+                prio = 0.5
+            if prio > 0:
+                cands.append((prio, t, i, name or ""))
+        fill = _CATEGORY_FILL.get(category or "", _DEFAULT_FILL)
+        k = 0
+        for prio, t, i, name in sorted(cands, key=lambda c: (-c[0], c[1])):
+            if len(pops) >= want:
+                break
+            if any(abs(t - p.t) < ec.min_gap_seconds for p in pops):
+                continue
+            if not name:
+                name = fill[k % len(fill)]
+                k += 1
+            pops.append(Pop(max(0.0, t - 0.05), name, _trigger(ec, name), words[i]["word"]))
+        pops.sort(key=lambda p: p.t)
     return pops
 
 

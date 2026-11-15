@@ -44,6 +44,29 @@ class RichyError(Exception):
     """An expected, user-facing failure. The CLI prints the message without a traceback."""
 
 
+def get_env(name: str) -> str | None:
+    """An environment variable such as an API key. On Windows, `setx` only reaches programs
+    started *after* it ran, so a terminal/VS Code/dashboard that was already open doesn't see a
+    newly saved key. If it's missing from this process, read the saved value from the user's
+    environment in the registry (and cache it in os.environ for child processes)."""
+    value = os.environ.get(name)
+    if value or os.name != "nt":
+        return value or None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            raw, kind = winreg.QueryValueEx(key, name)
+    except OSError:
+        return None
+    value = os.path.expandvars(raw) if kind == winreg.REG_EXPAND_SZ else str(raw)
+    value = value.strip().strip('"')
+    if value:
+        os.environ[name] = value
+        log.debug("Read %s from the saved user environment (this terminal predates `setx`).", name)
+    return value or None
+
+
 def setup_logging(level: str = "INFO") -> None:
     logging.basicConfig(
         level=level.upper(),
