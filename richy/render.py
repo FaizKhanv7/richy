@@ -15,6 +15,10 @@ Each clip is a single ffmpeg pass (plus a quick audio-only loudness measurement)
   ass                        word-by-word highlighted captions, 2-3 words at a time
   amix + loudnorm            whoosh SFX on the intro, then normalize to -14 LUFS (two-pass)
 
+render.edit: advanced (edit.py) plans the clip as stitched beats first; the same single pass then
+takes one input per beat, frames each beat (facecam / gameplay / split), concatenates them and adds
+mood music (ducked under speech), a hook title and crashout hits on top of the above.
+
 To add a layout: write a function with the same signature as _layout_stacked, register it in
 LAYOUTS, add its name to RenderConfig.layout (and a config section if it needs options).
 """
@@ -35,11 +39,30 @@ from .captions import provider_name as caption_provider
 from .config import RenderConfig, Settings, SubtitleConfig
 from .detect import moments_path
 from .emoji import canvas_size, pick_pops, pop_frames
+from .edit import (
+    EditPlan,
+    add_title,
+    beat_audio,
+    beat_inputs,
+    clean_title,
+    frame_cam,
+    frame_fullcam,
+    frame_game,
+    frame_split,
+    music_cues,
+    music_graph,
+    plan_edit,
+    quantize,
+    zoom_expr,
+    _select_expr,
+)
+from .sfx import SfxHit, flash_graph, pick_sfx, sfx_graph
 from .styles import GameplayPick, facecam_graph, find_facecam, gameplay_graph, pick_gameplay, split_heights
 from .utils import (
     RichyError,
     ffprobe,
     make_progress,
+    media_duration,
     read_json,
     replace_with_retry,
     run_ffmpeg,
@@ -134,6 +157,10 @@ def _zoom_expr(rc: RenderConfig, duration: float, peak: float) -> str | None:
     return "1+" + "+".join(parts) if parts else None
 
 
+def fx_names(cfg: Settings) -> set[str]:
+    return set(cfg.render.sfx.triggers)
+
+
 def _find_whoosh(cfg: Settings) -> Path | None:
     fx = cfg.render.effects
     if not fx.whoosh:
@@ -145,7 +172,8 @@ def _find_whoosh(cfg: Settings) -> Path | None:
             raise RenderError(f"render.effects.whoosh_file not found: {p}")
         return p
     if sfx.is_dir():
-        files = sorted(f for f in sfx.iterdir() if f.suffix.lower() in SFX_EXTS)
+        # (not a word sound effect someone dropped in, like correct.mp3)
+        files = sorted(f for f in sfx.iterdir() if f.suffix.lower() in SFX_EXTS and f.stem not in fx_names(cfg))
         named = [f for f in files if "whoosh" in f.name.lower()]
         if named or files:
             return (named or files)[0]
@@ -273,23 +301,34 @@ def _render_one(
     progress: Any,
     src_size: tuple[int, int] = (1920, 1080),
     gameplay: GameplayPick | None = None,
+    plan: EditPlan | None = None,
 ) -> dict[str, Any]:
     rc = cfg.render
-    start, end = float(moment["start"]), float(moment["end"])
-    dur = end - start
+    adv = rc.advanced
+    if plan is not None:
+        start, end = plan.span  # the stretch of source the edit is cut from
+        quantize(plan, rc.fps)
+        dur = plan.duration
+    else:
+        start, end = float(moment["start"]), float(moment["end"])
+        dur = end - start
     peak = float(moment["peak"]) - start
     work.mkdir(parents=True, exist_ok=True)
     tag = f"Clip {moment['rank']}"
 
-    # style: which one this clip actually gets (facecam falls back when there's no webcam)
+    # style: which one this clip actually gets (facecam falls back when there's no webcam). An
+    # advanced edit looks for the facecam in the default style too, to switch framings.
     style, info = rc.style, {}
     crop = None
-    if style == "facecam":
+    fc = None
+    want_cam = style == "facecam" or (plan is not None and style == "default" and adv.switch_layouts)
+    if want_cam:
         ht, _ = split_heights(rc, rc.facecam.split)
-        fc = find_facecam(video, start, dur, rc.facecam, src_size[0], src_size[1], rc.width / ht)
+        fc = find_facecam(video, start, end - start, rc.facecam, src_size[0], src_size[1], rc.width / ht)
         if fc.crop is None:
-            log.warning("%s: no facecam found (%s); using the '%s' style.", tag, fc.reason, rc.facecam.fallback)
-            style = rc.facecam.fallback
+            if style == "facecam":
+                log.warning("%s: no facecam found (%s); using the '%s' style.", tag, fc.reason, rc.facecam.fallback)
+                style = rc.facecam.fallback
             info["facecam"] = {"found": False, "reason": fc.reason}
         else:
             crop = fc.crop
@@ -303,35 +342,64 @@ def _render_one(
         rc = rc.model_copy(deep=True)
         rc.subtitles.y_position = (rc.gameplay if style == "gameplay" else rc.facecam).caption_y
 
-    inputs = ["-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(video)]
-    if whoosh:
-        inputs += ["-i", str(whoosh)]
-    n_inputs = 2 if whoosh else 1
     style_inputs: list[str] = []
     if style == "gameplay" and gameplay:
         # -an: the background is always muted (its audio is never even decoded)
         style_inputs = ["-an", "-stream_loop", "-1", "-ss", f"{gameplay.start:.3f}", "-i", str(gameplay.path)]
         info["gameplay"] = {"file": gameplay.path.name, "start": gameplay.start}
 
-    # video
-    zoom = _zoom_expr(rc, dur, peak)
-    v = [f"[0:v]fps={rc.fps},setsar=1[src]"]
-    if style == "gameplay":
-        v += gameplay_graph(rc, zoom, "src", n_inputs, "laid")
-        n_inputs += 1
-        last = "laid"
-    elif style == "facecam" and crop is not None:
-        v += facecam_graph(rc, zoom, "src", crop, "laid")
-        last = "laid"
-    else:
-        v.append(LAYOUTS[rc.layout](rc, "src", "laid"))
-        last = "laid"
-        if zoom:
-            v.append(f"[{last}]zoompan=z='{zoom}':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-                     f":s={rc.width}x{rc.height}:fps={rc.fps}[zoomed]")
-            last = "zoomed"
+    extra_hits: list[SfxHit] = []
+    if plan is None:
+        inputs = ["-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(video)]
+        if whoosh:
+            inputs += ["-i", str(whoosh)]
+        n_inputs = 2 if whoosh else 1
 
-    words = _clip_words(transcript, start, end) if transcript else []
+        # video
+        zoom = _zoom_expr(rc, dur, peak)
+        v = [f"[0:v]fps={rc.fps},setsar=1[src]"]
+        if style == "gameplay":
+            v += gameplay_graph(rc, zoom, "src", n_inputs, "laid")
+            n_inputs += 1
+            last = "laid"
+        elif style == "facecam" and crop is not None:
+            v += facecam_graph(rc, zoom, "src", crop, "laid")
+            last = "laid"
+        else:
+            v.append(LAYOUTS[rc.layout](rc, "src", "laid"))
+            last = "laid"
+            if zoom:
+                v.append(f"[{last}]zoompan=z='{zoom}':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                         f":s={rc.width}x{rc.height}:fps={rc.fps}[zoomed]")
+                last = "zoomed"
+        audio = _audio_chain(has_audio, whoosh is not None, rc.effects.sfx_volume, "mix")
+        words = _clip_words(transcript, start, end) if transcript else []
+    else:
+        v, audio, extra_hits, edit_info = _edit_graph(cfg, rc, plan, video, moment, style, crop, fc, whoosh,
+                                                      has_audio, src_size)
+        inputs = [arg for b in plan.beats for arg in beat_inputs(b, video)]
+        n_inputs = len(plan.beats)
+        if whoosh:
+            inputs += ["-i", str(whoosh)]
+            n_inputs += 1
+        if style == "gameplay":
+            v += gameplay_graph(rc, None, "src", n_inputs, "laid")
+            n_inputs += 1
+        last = "laid"
+        info["edit"] = edit_info
+        words = plan.remap_words(transcript.get("words", [])) if transcript else []
+
+    # Word sound effects (mixed in below), each with a color flash over the picture (under the
+    # emoji and captions, so those stay crisp). An advanced edit adds its crashout hits.
+    hits = pick_sfx(words, rc.sfx, dur, cfg.paths.sfx_dir) if words else []
+    if extra_hits:
+        gap = max(1.5, rc.sfx.min_gap_seconds)
+        hits = sorted([h for h in hits if all(abs(h.t - x.t) >= gap for x in extra_hits)] + extra_hits,
+                      key=lambda h: h.t)
+    flashes = flash_graph(hits, rc.sfx, rc.width, rc.height, rc.fps, last, "flashed")
+    if flashes:
+        v += flashes
+        last = "flashed"
     # Emoji pop-ups: each is an extra image-sequence input, shifted to its word's time and
     # overlaid above the caption line (after the zoom, so they don't move with it).
     emoji_inputs: list[str] = []
@@ -353,8 +421,13 @@ def _render_one(
             last = f"ov{k}"
             log.debug("emoji %s at %.2fs on '%s'", pop.trigger.emoji, pop.t, pop.word)
 
-    if rc.subtitles.enabled and transcript:
-        (work / "subs.ass").write_text(build_ass(words, rc), encoding="utf-8")
+    title = clean_title(plan.title) if plan is not None and adv.title and plan.title else ""
+    subs = rc.subtitles.enabled and transcript is not None
+    if subs or title:
+        ass = build_ass(words if subs else [], rc)
+        if title:
+            ass = add_title(ass, title, rc, dur)
+        (work / "subs.ass").write_text(ass, encoding="utf-8")
         # ffmpeg runs with cwd=work, so the filter only sees relative paths (no Windows "C:" escaping).
         sub = "ass=subs.ass"
         fonts = cfg.paths.fonts_dir
@@ -368,7 +441,6 @@ def _render_one(
     v.append(f"[{last}]format=yuv420p[v]")
 
     # audio
-    audio = _audio_chain(has_audio, whoosh is not None, rc.effects.sfx_volume, "mix")
     norm = f"loudnorm=I={rc.loudness_lufs}:TP={rc.true_peak_db}:LRA=11"  # fallback: single-pass
     if has_audio and rc.two_pass_loudnorm:
         m = _measure_loudness(inputs, audio, rc)
@@ -388,21 +460,168 @@ def _render_one(
             if m2:
                 gain = min(gain + max(0.0, min(rc.loudness_lufs - float(m2["input_i"]), 6.0)), 30.0)
             norm = chain(gain)
-    a = f"{audio};[mix]{norm},aresample=48000[a]" if has_audio else f"{audio};[mix]anull[a]"
+    # Word sound effects and music go in after the voice is normalized (so they don't change its
+    # gain), then one more limiter keeps the peaks in check.
+    n_in = sum(1 for x in [*inputs, *style_inputs, *emoji_inputs] if x == "-i")
+    fx = sfx_graph(hits, n_in, rc.sfx.volume, "sfxm")
+    a = f"{audio};[mix]{norm},aresample=48000[nrm]" if has_audio else f"{audio};[mix]anull[nrm]"
+    mixes = ["nrm"]
+    if fx:
+        a += f";{fx}"
+        mixes.append("sfxm")
+        info["sfx"] = [{"sound": h.name, "t": round(h.t, 2), "word": h.word} for h in hits]
+        log.info("Clip %s: sound effects %s", moment["rank"],
+                 ", ".join(f"{h.name} @{h.t:.1f}s ('{h.word}')" for h in hits))
+    sfx_inputs = [arg for h in hits for arg in ("-i", str(h.path))]
+    music_inputs: list[str] = []
+    if plan is not None:
+        cues = music_cues(plan, cfg, f"{out_path.stem}|{start:.1f}")
+        if cues:
+            mc = adv.music
+            music_inputs, mg = music_graph(cues, n_in + len(hits), mc, out_path.stem, "mus")
+            a += f";{mg}"
+            if mc.duck and has_audio:
+                # duck the music under speech: the normalized voice is the sidechain key
+                a += (";[nrm]asplit=2[nrmA][key];"
+                      "[mus][key]sidechaincompress=threshold=0.025:ratio=6:attack=20:release=400[musd]")
+                mixes[0] = "nrmA"
+                mixes.append("musd")
+            else:
+                mixes.append("mus")
+            info["edit"]["music"] = [{"mood": c.mood, "file": c.path.name, "from": round(c.start, 2),
+                                      "to": round(c.end, 2)} for c in cues]
+            log.info("Clip %s: music %s", moment["rank"],
+                     ", ".join(f"{c.mood} ({c.path.name}) {c.start:.0f}-{c.end:.0f}s" for c in cues))
+    if len(mixes) > 1:
+        ceiling = 10 ** (rc.true_peak_db / 20)
+        a += (";" + "".join(f"[{x}]" for x in mixes) + f"amix=inputs={len(mixes)}:duration=first:normalize=0,"
+              f"alimiter=limit={ceiling:.4f}:attack=3:release=60:level=false[a]")
+    else:
+        a += ";[nrm]anull[a]"
 
     tmp = out_path.with_name(out_path.stem + ".tmp.mp4")
     run_ffmpeg(
-        [*inputs, *style_inputs, *emoji_inputs, "-filter_complex", ";".join(v) + ";" + a, "-map", "[v]", "-map", "[a]",
+        [*inputs, *style_inputs, *emoji_inputs, *sfx_inputs, *music_inputs,
+         "-filter_complex", ";".join(v) + ";" + a, "-map", "[v]", "-map", "[a]",
          "-c:v", "libx264", "-preset", rc.preset, "-crf", str(rc.crf), "-profile:v", "high",
          "-c:a", "aac", "-b:a", rc.audio_bitrate, "-ar", "48000",
          "-movflags", "+faststart", "-threads", str(threads), "-t", f"{dur:.3f}", str(tmp)],
-        description=f"Clip {moment['rank']:>2} ({dur:.0f}s)",
+        description=f"Clip {moment['rank']:>2} ({dur:.0f}s{', advanced' if plan is not None else ''})",
         duration=dur,
         progress=progress,
         cwd=work,
     )
     replace_with_retry(tmp, out_path)  # the dashboard may briefly hold the old file open
     return info
+
+
+def _edit_graph(cfg: Settings, rc: RenderConfig, plan: EditPlan, video: Path, moment: dict[str, Any], style: str,
+                crop: Any, fc: Any, whoosh: Path | None, has_audio: bool,
+                src_size: tuple[int, int]) -> tuple[list[str], str, list[SfxHit], dict[str, Any]]:
+    """Video graph (ending in [laid], or [src] for the gameplay style), audio graph (ending in
+    [mix]), crashout hits and info for an advanced edit. Input k is beat k (see beat_inputs)."""
+    from .config import SfxTrigger
+    from .sfx import sound_path
+    from .styles import Box
+
+    adv, fx = rc.advanced, rc.effects
+    beats, offsets = plan.beats, plan.offsets()
+    K = len(beats)
+
+    # where the camera crop for full-screen "cam" beats comes from
+    # (a square around the face, taken from the split view's crop: that one is framed on the face
+    # and stays inside the cam overlay, whose detected box can include UI around it)
+    cam_crop = None
+    fullcam = False
+    if fc is not None and fc.crop is not None:
+        base, side = fc.crop, min(fc.crop.w, fc.crop.h)
+        fx_c = fc.face.x + fc.face.w / 2 if fc.face is not None else base.x + base.w / 2
+        x = min(max(fx_c - side / 2, base.x), base.x + base.w - side)
+        cam_crop = Box(x, base.y + (base.h - side) / 2, side, side)
+    elif fc is not None and "fills the screen" in (fc.reason or ""):
+        fullcam = True
+
+    # zoom punches (output time): the moment's peak, and where each crashout starts
+    punches: list[float] = []
+    p_out = plan.to_out(float(moment.get("peak", -1)))
+    if p_out is not None and fx.punch_zoom > 0:
+        punches.append(p_out)
+    hits: list[SfxHit] = []
+    if adv.crashout_hits:
+        trig = rc.sfx.triggers.get("boom") or SfxTrigger()
+        boom = sound_path("boom", trig, cfg.paths.sfx_dir)
+        for k, b in enumerate(beats):
+            if b.mood == "rage" and (k == 0 or beats[k - 1].mood != "rage") and offsets[k] > 0.3:
+                punches.append(offsets[k] + 0.05)
+                if boom is not None:
+                    hits.append(SfxHit(offsets[k], "boom", boom, trig.volume * 1.2, "(crashout)", "#FF1E1E"))
+
+    v: list[str] = []
+    used: list[str] = []
+    for k, b in enumerate(beats):
+        p, d = f"b{k}", b.duration
+        sel = _select_expr(b)
+        # (timestamps from 0 per beat: after a seek, .ts snippets don't always start at 0)
+        chain = f"[{k}:v]setpts=PTS-STARTPTS,fps={rc.fps},setsar=1"
+        if sel:
+            chain += f",select='{sel}',setpts=N/({rc.fps}*TB)"
+        chain += f",tpad=stop_mode=clone:stop_duration=1,trim=duration={d:.4f},setpts=PTS-STARTPTS[{p}r]"
+        v.append(chain)
+        if style == "gameplay":  # one layout for the whole edit, applied after the concat
+            used.append("gameplay")
+            continue
+        framing = b.framing
+        local = [t - offsets[k] for t in punches if offsets[k] <= t < offsets[k] + d]
+        if framing == "split" and style == "default" and not adv.switch_layouts:
+            framing = "game"
+        if framing == "cam" and cam_crop is not None and adv.switch_layouts:
+            v += frame_cam(rc, f"{p}r", f"{p}f", p, cam_crop, adv.cam_zoom)
+        elif framing == "cam" and fullcam:
+            v += frame_fullcam(rc, f"{p}r", f"{p}f", p, 0.5, adv.cam_zoom)
+        elif (framing == "split" or style == "facecam") and crop is not None:
+            framing = "split"
+            v += frame_split(rc, f"{p}r", f"{p}f", p, crop)
+        else:
+            if framing == "cam" and b.role in ("payoff", "reaction", "hook"):
+                local.append(0.12)  # no camera to cut to: punch in on the reaction instead
+            framing = "game"
+            v += frame_game(rc, f"{p}r", f"{p}f", p)
+        used.append(framing)
+        z = zoom_expr(rc.fps, d, sorted(local), fx.punch_zoom,
+                      intro=fx.intro_zoom if k == 0 else 0.0, intro_seconds=fx.intro_seconds,
+                      hold=fx.punch_hold_seconds)
+        v.append(_zp(rc, z, f"{p}f", f"{p}z"))
+        v.append(f"[{p}z]format=yuv420p,setsar=1[{p}v]")
+    if style == "gameplay":
+        v.append("".join(f"[b{k}r]" for k in range(K)) + f"concat=n={K}:v=1:a=0[src]")
+    else:
+        v.append("".join(f"[b{k}v]" for k in range(K)) + f"concat=n={K}:v=1:a=0[laid]")
+
+    if has_audio:
+        a = ";".join(beat_audio(k, b, f"ba{k}") for k, b in enumerate(beats))
+        a += ";" + "".join(f"[ba{k}]" for k in range(K)) + f"concat=n={K}:v=0:a=1[a0]"
+    else:
+        a = "anullsrc=r=48000:cl=stereo[a0]"
+    fmt = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    if whoosh:
+        a += (f";[{K}:a]{fmt},volume={fx.sfx_volume:.3f}[wh];"
+              f"[a0][wh]amix=inputs=2:duration=first:normalize=0[mix]")
+    else:
+        a += ";[a0]anull[mix]"
+
+    info = plan.to_json()
+    for bj, f in zip(info["beats"], used):
+        bj["framing_used"] = f
+    log.info("Clip %s: %d beats, %.1f s, framings %s%s", moment["rank"], K, plan.duration, "/".join(used),
+             f", {len(hits)} crashout hit(s)" if hits else "")
+    return v, a, hits, info
+
+
+def _zp(rc: RenderConfig, z: str | None, src: str, out: str) -> str:
+    if not z:
+        return f"[{src}]null[{out}]"
+    return (f"[{src}]zoompan=z='{z}':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":s={rc.width}x{rc.height}:fps={rc.fps}[{out}]")
 
 
 # --------------------------------------------------------------------------- public API
@@ -460,6 +679,71 @@ def _refine_transcripts(cfg: Settings, video_id: str, video: Path, moments: list
         write_json_atomic(path, data)
         result[m["rank"]] = (data, path)
     return result
+
+
+def _chat_rows(cfg: Settings, video_id: str, video: Path, moment: dict[str, Any], same_file: bool,
+               duration: float) -> list[tuple[float, str]]:
+    """Chat messages in the clip source's timeline: the VOD's chat replay, or a live session's chat."""
+    rows: list[tuple[float, str]] = []
+    try:
+        if moment.get("session_time") and video.name == "source.ts":  # live trigger snippet
+            chat = video.parent.parent.parent / "chat.jsonl"
+            off = float(moment["session_time"][0]) - float(moment["start"])
+            if chat.exists():
+                for line in chat.read_text(encoding="utf-8").splitlines():
+                    r = json.loads(line)
+                    rows.append((float(r["t"]) - off, str(r.get("message", ""))))
+        elif same_file:
+            from .detect import _load_chat
+
+            c = _load_chat(cfg.paths.raw_dir / f"{video_id}.chat.json", duration)
+            if c is not None:
+                rows = list(zip((float(t) for t in c.ts), c.msgs))
+    except (OSError, ValueError, KeyError, RichyError) as e:
+        log.debug("chat for the edit plan unavailable: %s", e)
+    return rows
+
+
+def _plan_all(cfg: Settings, video_id: str, video: Path, moments: list[dict[str, Any]],
+              transcript: dict[str, Any] | None, transcript_path: Path | None,
+              clip_tr: dict[int, tuple[dict[str, Any] | None, Path]]) -> dict[int, EditPlan]:
+    """Plan every clip's beats; for VODs also make each clip's captions for the planned stretch."""
+    adv = cfg.render.advanced
+    total = media_duration(video) or 0.0
+    same_file = video == (cfg.paths.raw_dir / f"{video_id}.mp4").resolve()
+    meta_path = cfg.paths.raw_dir / f"{video_id}.json"
+    try:
+        meta = read_json(meta_path) if meta_path.exists() else {}
+    except (OSError, ValueError):
+        meta = {}
+    live = transcript_path is not None
+    refine = transcript_refined(cfg) and not live
+    language = (transcript or {}).get("language")
+    plans: dict[int, EditPlan] = {}
+    for m in moments:
+        peak = float(m.get("peak", (float(m["start"]) + float(m["end"])) / 2))
+        if live or m.get("manual"):  # live: the snippet already is the wider window; manual: you chose it
+            lo, hi = float(m["start"]), float(m["end"])
+        else:
+            lo = max(0.0, min(float(m["start"]), peak - adv.window_before_seconds))
+            hi = max(float(m["end"]), peak + adv.window_after_seconds)
+            hi = min(total, hi) if total else hi
+        words = (transcript or {}).get("words") or []
+        if not words and refine:  # no usable draft transcript: transcribe the whole window first
+            got = _refine_transcripts(cfg, video_id, video, [dict(m, start=round(lo, 3), end=round(hi, 3))],
+                                      language)
+            clip_tr[m["rank"]] = got[m["rank"]]
+            words = (got[m["rank"]][0] or {}).get("words") or []
+        plan = plan_edit(cfg, video, dict(m, orig_start=m["start"], orig_end=m["end"]), (lo, hi), words,
+                         cfg.paths.clips_dir / ".plans" / f"{video_id}_{m['rank']}.json", meta,
+                         _chat_rows(cfg, video_id, video, m, same_file, total))
+        plans[m["rank"]] = plan
+        if refine and clip_tr.get(m["rank"], (None,))[0] is transcript:  # captions for the planned stretch
+            a, b = plan.span
+            got = _refine_transcripts(cfg, video_id, video, [dict(m, start=round(a, 3), end=round(b, 3))],
+                                      language, (transcript or {}).get("words") if same_file else None)
+            clip_tr[m["rank"]] = got[m["rank"]]
+    return plans
 
 
 def render(
@@ -533,13 +817,24 @@ def render(
     # Per-clip transcripts: the full transcript, or (draft + refine mode) a re-transcription of
     # just this clip with transcribe.clip_model. Live clips bring their own and are never refined.
     clip_tr: dict[int, tuple[dict[str, Any] | None, Path]] = {m["rank"]: (transcript, tpath) for m, *_ in jobs}
-    if jobs and transcript_refined(cfg) and transcript_path is None and (rc.subtitles.enabled or rc.emoji.enabled):
-        # The full transcript is only a valid fallback when the clip is cut from the same file
-        # it was made from (not a downloaded section with its own timeline).
-        same_file = video == (cfg.paths.raw_dir / f"{video_id}.mp4").resolve()
+    # The full transcript is only valid for clips cut from the same file it was made from (not a
+    # downloaded section with its own timeline).
+    same_file = video == (cfg.paths.raw_dir / f"{video_id}.mp4").resolve()
+    refine = (bool(jobs) and transcript_refined(cfg) and transcript_path is None
+              and (rc.subtitles.enabled or rc.emoji.enabled or rc.edit == "advanced"))
+    if refine and rc.edit != "advanced":
         clip_tr.update(_refine_transcripts(cfg, video_id, video, [m for m, *_ in jobs],
                                            (transcript or {}).get("language"),
                                            (transcript or {}).get("words") if same_file else None))
+    elif jobs and rc.edit == "advanced" and transcript_path is None and not same_file:
+        transcript = None  # its times don't match this file; _plan_all transcribes what it needs
+        clip_tr = {r: (None, tp) for r, (_, tp) in clip_tr.items()}
+
+    # Advanced edits: plan each clip's beats (LLM) before anything is rendered; the captions are
+    # then made for exactly the stretch the beats come from.
+    plans: dict[int, EditPlan] = {}
+    if jobs and rc.edit == "advanced":
+        plans = _plan_all(cfg, video_id, video, [m for m, *_ in jobs], transcript, transcript_path, clip_tr)
 
     # Background gameplay is picked (and downloaded, the first time) before the progress bars start.
     picks: dict[int, GameplayPick] = {}
@@ -555,7 +850,7 @@ def render(
             futures = {
                 pool.submit(_render_one, cfg, video, m, clip_tr[m["rank"]][0], out,
                             work_root / f"{video_id}_{m['rank']}", whoosh, has_audio, threads, progress,
-                            src_size, picks.get(m["rank"])):
+                            src_size, picks.get(m["rank"]), plans.get(m["rank"])):
                 (m, out, sidecar, sig, base)
                 for m, out, sidecar, sig, base in jobs
             }

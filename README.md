@@ -16,6 +16,13 @@ clipper live "https://www.twitch.tv/somechannel"
 
 This records the stream and makes a clip whenever chat or the audio spikes.
 
+Two switches change what you get, on every command and in the dashboard:
+
+```powershell
+clipper live "https://www.twitch.tv/somechannel" --sensitivity max   # clip every reaction (launch day)
+clipper run "<url>" --edit advanced     # stitched beats, mood music, facecam switches, hook title
+```
+
 ## Layout
 
 ```
@@ -189,9 +196,30 @@ clipper clip "<url>" 1:23:45 1:24:20      # clip an exact range yourself (captio
 
 clipper dashboard                         # review clips in the browser (http://localhost:8765)
 
+clipper run "<url>" --length 60           # aim for ~60 s clips (default: 15-55 s, picked per clip)
 clipper run "<url>" --style gameplay      # clip on top, random muted gameplay below
 clipper run "<url>" --style facecam       # streamer's webcam on top, the gameplay below
+
+clipper run "<url>" --sensitivity high    # 2-3x more clips (normal | high | max)
+clipper run "<url>" --edit advanced       # editor-style cuts instead of one continuous clip
 ```
+
+### Sensitivity (how many clips)
+
+`sensitivity` in `config.yaml` (or `--sensitivity` / the dashboard's Sensitivity box) sets how
+easily a moment counts as clip-worthy. It scales the thresholds you have in `config.yaml`, so
+your own tuning carries over:
+
+| | live chat spike | live audio spike | live cooldown | VOD |
+|---|---|---|---|---|
+| `normal` | 3.0x usual | z 3.0, +6 dB | 90 s | top 15, min score 2 |
+| `high` | 2.1x | z 2.25, +4.2 dB | 45 s | top 30, min score 1, reranker more inclusive |
+| `max` | 1.6x | z 1.8, +3 dB | 22 s | top 45, no minimum, reranker keeps first impressions, reveals, any real reaction |
+
+Replaying four recorded sessions gave 0-2 clips per 10 minutes on `normal`, 2-6 on `high`
+and 7-10 on `max`. Use `max` for launch streams (a new game, first impressions), where you want
+the streamer opening the game for the first time even though nothing "spikes". And for anything
+it still misses, press **Clip now** in the dashboard (or **C** in the live terminal).
 
 ### clip (pick the timestamps yourself)
 
@@ -371,10 +399,27 @@ For each moment, one ffmpeg pass produces `data/clips/<id>_<n>.mp4`:
    dropping `assets/emoji/<name>.png` (e.g. `laugh.png`, transparent background). Each
    animation is generated once into `assets/emoji/.cache/`, so it adds only about a second to
    each render. Turn it off with `render.emoji.enabled: false`.
-5. **Effects**: a 0.3 s zoom-out transition at the start with the whoosh from `assets/sfx`,
+5. **Sound effects**: like the emoji, but audio. Trigger words get a sound mixed in right on
+   the word: "facts" / "that's right" → a "correct" ding, "wrong" / "nope" → a buzzer,
+   "oh my god" / "no way" → a deep boom, "money" / "million" → cha-ching, "let's go" /
+   "clutch" → an air horn. Very common words ("no", "yes", "what", "bro", "W") only count when
+   they're stressed: ending in `!`, `?` or `.`, in CAPS, repeated ("no no no"), or followed by
+   a pause. Otherwise every sentence would get a buzzer. Up to 4 per clip, at least 4 s apart,
+   never over the intro whoosh. Each one also flashes a see-through tint over the video
+   (green for correct / cash, red for wrong / boom, gold for the air horn): it snaps in, holds
+   for a moment and fades out over 0.6 s, under the captions and emoji so they stay readable.
+   Change a set's `color`, or `flash_opacity` / `flash_seconds`, or turn it off with
+   `render.sfx.flash: false`. The sounds are mixed in after the voice is normalized (so they don't
+   change its level) and go through the final peak limiter.
+   The built-in sounds are synthesized stand-ins (made once into `assets/sfx/.builtin/`). For
+   the real meme sounds, drop your own file named after the set into `assets/sfx/`
+   (`correct.mp3`, `wrong.wav`, `boom.mp3`, `cash.wav`, `airhorn.mp3`) and it's used instead.
+   Add your own sets, words and files under `render.sfx.triggers`, change the level with
+   `render.sfx.volume`, or turn it off with `render.sfx.enabled: false`.
+6. **Effects**: a 0.3 s zoom-out transition at the start with the whoosh from `assets/sfx`,
    and a quick zoom punch (+12 %) at the peak. The bundled `whoosh.wav` is a synthesized
    placeholder; replace it with your own. Any file with "whoosh" in its name is picked up.
-6. **Loudness**: measure, apply one linear gain to reach -14 LUFS, then a peak limiter at -1.5 dB.
+7. **Loudness**: measure, apply one linear gain to reach -14 LUFS, then a peak limiter at -1.5 dB.
    Loud moments stay louder than the talking around them. (A plain two-pass `loudnorm` falls
    back to dynamic compression whenever a linear gain would clip, which flattens exactly the
    scream or explosion that made the moment worth clipping.)
@@ -415,6 +460,33 @@ clipper facecam VIDEO_ID 1:02:30     # prints the box + saves a preview PNG with
 then copy the printed `region: [x, y, w, h]` into `render.facecam` in `config.yaml`
 (remove it again before clipping a different streamer).
 
+#### Advanced edits
+
+`--edit advanced` (or `render.edit: advanced`, or Edit → Advanced in the dashboard) cuts each
+moment like an editor instead of one continuous clip:
+
+- **Beats.** The LLM (`detect.llm`) reads the transcript, chat and loudness of a wider stretch
+  (75 s before the peak, 25 s after) and plans 2-6 beats: setup → build → payoff → reaction. It
+  can open on a 1-3 s flash-forward of the payoff, then rewind (`cold_open`).
+- **Jump cuts.** Silences inside a beat are cut out. A long pause with gameplay noise in it keeps
+  only its last 2 s, which is what the streamer is about to react to.
+- **Framing per beat.** `cam` = the facecam big (reactions, crashouts), `game` = the gameplay
+  (your `render.layout`), `split` = cam over gameplay. Without a facecam, reaction beats get a
+  zoom punch instead; with a full-screen camera (IRL / just chatting), cam beats are a close crop.
+- **Music per mood.** Each beat has a mood: calm (no music), funny, hype, rage, tense, wholesome.
+  Drop tracks into `assets\music\<mood>\` (phonk for rage, trap for hype, goofy for funny...).
+  A random one is picked per clip and ducked under speech. Until you add some, simple
+  synthesized stand-in loops are used (`music.builtin: false` turns them off). Only use music
+  you have the rights to.
+- **Crashouts.** Where a rage beat starts: a boom, a red flash and a zoom punch.
+- **Hook title.** A white box at the top with a title the LLM writes ("He Said It Was Impossible").
+
+Captions, emoji and word sound effects work as usual on the stitched timeline. The plan is
+saved to `data/clips/.plans/<id>_<n>.json`, and the clip's `.json` lists the beats, framings and
+music used. Live mode records the wider window for each clip when the session runs with
+`--edit advanced`, so clips arrive ~15 s later. Without a Groq key, a simple plan is used
+(setup, then the peak in a reaction framing).
+
 Clips render in parallel (`render.workers`, default 2; `--workers` overrides it), and each
 ffmpeg gets an equal share of the CPU threads. On a Ryzen 7, a 35 s clip takes roughly
 10–30 s depending on the source resolution. A clip is skipped when its `.mp4` and sidecar
@@ -443,11 +515,17 @@ How it works, and why it keeps up on a CPU:
 - **Chat**: Twitch over anonymous, read-only IRC (no account or token needed); YouTube through
   pytchat. For YouTube use the channel's `/live` URL; it is resolved to the current broadcast
   on every reconnect.
-- **Triggers**: every second, richy compares chat messages/s over the last 10 s with the 3
-  minutes before, and the 2 s loudness with the last minute. A spike past the threshold fires
-  once, on the rising edge. Within the cooldown (90 s) further spikes are logged but not
-  clipped. If chat and audio spike for the same moment, they're merged into one clip that
-  scores higher.
+- **Triggers**: every second, richy compares chat activity over the last 10 s with the 3
+  minutes before, and the 2 s loudness with the last minute. Chat activity is reaction-weighted:
+  KEKW / LUL / LMAO / ??? / W / 💀 count 3x and "clip it" 5x, so a huge chat that's always busy
+  still spikes when everyone starts reacting. Bots and !commands aren't counted. Separately,
+  three different chatters asking for a clip within 20 s is a trigger of its own
+  (`live.chat.clip_requests`). A spike past the threshold fires once, on the rising edge. Within
+  the cooldown (90 s) further spikes are logged but not clipped. If two signals fire for the
+  same moment, they're merged into one clip that scores higher. How easily all this fires is the
+  `sensitivity` (see above).
+- **Clip it yourself**: press **C** in the live terminal, or **Clip now** on the job in the
+  dashboard, and the last ~30 s become a clip right away (no cooldown, no queue limit).
 - **Clipping**: as soon as the buffer holds `[peak - 25 s, peak + 10 s]` (up to one segment
   later), those segments are copied into `triggers/<n>/source.ts`, which takes no time. One
   background worker then transcribes only that ~35 s piece (the Whisper model stays loaded, beam
@@ -458,7 +536,11 @@ How it works, and why it keeps up on a CPU:
   logged.
 - **Reconnects**: if the stream drops, goes offline or the connection fails, both recorder and
   chat retry with exponential backoff (5 s → 10 s → … → 2 min). A new recording run starts new
-  segments, and clips never span two runs.
+  segments, and clips never span two runs. After a chat reconnect the chat baseline starts over.
+- **Sleep**: while a session records, richy asks Windows not to go to sleep (closing a laptop lid
+  can still do it, depending on your power settings). If the PC sleeps or the stream stalls
+  anyway, the recording's clock is re-synced to the chat's, and the baselines restart, so clips
+  after that still cut the right moment.
 
 **Tuning thresholds.** Every session writes logs to `data/live/<session>/`:
 
@@ -490,6 +572,9 @@ clipper dashboard --port 9000 --no-open
 
 - **Make clips (VOD)** runs `clipper run <link> --top N` in the background.
 - **Go live** runs `clipper live <link>`.
+- **Sensitivity** and **Edit** apply to what you start (empty = `config.yaml`), and the page
+  remembers your choice.
+- A running live job has a **Clip now** button: it clips the last ~30 s, whatever chat is doing.
 
 Each job shows its status and latest log line; expand "log" for more (full logs are in
 `data/jobs/`). **Stop** on a live job works like Ctrl+C: recording stops and queued clips
@@ -516,7 +601,9 @@ Approve and Reject **move** the clip's `.mp4` and `.json` into those folders. No
 deleted, and a message shows where the clip went. **Back to review** puts it back where it
 came from. **Regenerate** re-renders the clip from its original moment using the current
 `config.yaml`, reloaded on every click, so you can tweak subtitle colors or `fg_zoom`, click
-Regenerate and compare. Only one clip regenerates at a time.
+Regenerate and compare. Only one clip regenerates at a time. **Re-render as** switches a clip's
+style and its edit (Simple / Advanced). A live clip made in simple mode only has its ~35 s
+snippet to work with, so an advanced re-render of it has less material to cut.
 
 The page refreshes every 10 seconds (every 3 while something is running), so clips appear as
 they finish. It listens only on `127.0.0.1` and has no login, so don't expose it to your
@@ -537,12 +624,13 @@ resolved from the config file's folder.
 - **YouTube "Sign in to confirm you're not a bot" / HTTP 403**: run `pip install -U yt-dlp`.
   YouTube changes often and yt-dlp updates to keep up.
 - **`Only N moment(s) scored at least detect.min_score`**: the video has few strong moments.
-  Lower `detect.min_score`, or look at `<id>.detect/signals.json` to see what each signal found.
+  Use `--sensitivity high` (or `max`), lower `detect.min_score`, or look at
+  `<id>.detect/signals.json` to see what each signal found.
 - **Groq rate limit (429)**: the free tier has per-minute token limits. richy retries with
   backoff and caches every finished batch, so just rerun. Lowering `detect.llm.concurrency` to
   1 also helps.
-- **Live: too many / too few clips**: look at `triggers.jsonl` and `signals.jsonl` for that
-  session, then adjust `live.energy.spike_z` / `min_jump_db` or `live.chat.spike_ratio` /
+- **Live: too many / too few clips**: try `--sensitivity high` / `max` (or back to `normal`).
+  For finer control, look at `triggers.jsonl` and `signals.jsonl` for that session, then adjust `live.energy.spike_z` / `min_jump_db` or `live.chat.spike_ratio` /
   `min_rate`. Replay a saved stream with `--speed 4 --dry-run` to try new values quickly.
 - **Live: `Stream not available (offline)`**: the channel isn't live. richy keeps retrying
   until `end_after_offline_minutes`.

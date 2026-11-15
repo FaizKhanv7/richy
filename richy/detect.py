@@ -616,7 +616,7 @@ Judge each candidate as a STANDALONE short that strangers will watch with no con
 - Does it make sense without having watched the stream? Does it hook in the first 3 seconds?
 - Penalize: routine gameplay talk, reading chat/donations, sponsor reads, menus, "be right back", setups with no payoff, moments that only work with earlier context.
 
-Compare the candidates against each other: be strict and spread your scores. Typical streams have only a few real 8+ moments.
+{strictness}
 0-2 nothing happens | 3-4 mild, needs context | 5-6 decent clip | 7-8 strong, most viewers react | 9-10 exceptional, likely viral
 
 For EACH candidate return:
@@ -625,7 +625,7 @@ For EACH candidate return:
 - category: "funny", "shocking", "hype", "wholesome" or "none"
 - start: second where the clip should begin (just before the setup, so the payoff makes sense; not mid-sentence)
 - end: second where it should end (right after the payoff and the immediate reaction; don't let it drag)
-  Aim for 20-40 seconds: tight clips perform best. Go longer only when the setup truly needs it. Hard limits: {min_len}-{max_len} seconds, inside the shown transcript range.
+  {aim} Hard limits: {min_len}-{max_len} seconds, inside the shown transcript range.
 - title: a punchy 3-8 word title for the short
 - reason: ONE line (max 20 words) saying concretely what happens and why it works
 
@@ -665,6 +665,21 @@ _RERANK_SCHEMA = {
 }
 
 
+# rerank's calibration line per detection sensitivity (config `sensitivity`)
+_STRICTNESS = {
+    "normal": "Compare the candidates against each other: be strict and spread your scores. Typical streams have "
+              "only a few real 8+ moments.",
+    "high": "Compare the candidates against each other and spread your scores, but the editor wants MORE clips than "
+            "usual from this stream: also give 5+ to genuine first impressions (the streamer seeing or trying "
+            "something for the first time: a new game, area, character, feature or reveal), strong honest reactions, "
+            "and moments a fan of the streamer would enjoy, even without a big punchline.",
+    "max": "The editor wants AS MANY usable clips as possible from this stream (think: a big game launch day). "
+           "Anything with a visible reaction, a first impression or first look at something new, a reveal, a funny "
+           "line, a fail, a hot take or a story counts: score it 5+ whenever a fan would enjoy watching it. Keep 0-3 "
+           "for truly dead moments (menus without talking, loading screens, reading donations, AFK).",
+}
+
+
 class _RerankItem(BaseModel):
     id: int
     score: float
@@ -689,7 +704,7 @@ def _transcript_text(words: list[dict[str, Any]], word_starts: list[float], star
 
 def _rerank(candidates: list[dict[str, Any]], words: list[dict[str, Any]], chat: _Chat | None,
             loud: list[tuple[int, float]], dc: DetectConfig, meta: dict[str, Any], cache_path: Path,
-            duration: float) -> dict[int, dict[str, Any]]:
+            duration: float, sensitivity: str = "normal") -> dict[int, dict[str, Any]]:
     """LLM verdict per candidate index: {score, category, start, end, title, reason}. Cached."""
     rr, lc = dc.rerank, dc.llm
     word_starts = [w["start"] for w in words]
@@ -705,7 +720,9 @@ def _rerank(candidates: list[dict[str, Any]], words: list[dict[str, Any]], chat:
         if spikes:
             entry["loud"] = spikes[:6]
         key_src = json.dumps({k: v for k, v in entry.items() if k != "id"}, sort_keys=True, ensure_ascii=False)
-        key = hashlib.sha256(f"{RERANK_VERSION}|{lc.model}|{rr.min_clip_seconds}|{rr.max_clip_seconds}|{key_src}"
+        sens = "" if sensitivity == "normal" else f"{sensitivity}|"  # normal keeps its old cache keys
+        key = hashlib.sha256(f"{RERANK_VERSION}|{lc.model}|{rr.min_clip_seconds}|{rr.max_clip_seconds}|"
+                             f"{dc.clip_seconds}|{sens}{key_src}"
                              .encode("utf-8")).hexdigest()[:24]
         items.append((i, entry, key))
 
@@ -722,7 +739,11 @@ def _rerank(candidates: list[dict[str, Any]], words: list[dict[str, Any]], chat:
         return out
 
     scorer = _LLMScorer(lc, meta)
-    system = _RERANK_PROMPT.format(min_len=int(rr.min_clip_seconds), max_len=int(rr.max_clip_seconds))
+    aim = (f"Make it about {dc.clip_seconds:.0f} seconds long: the editor asked for clips of that length."
+           if dc.clip_seconds else
+           "Aim for 20-40 seconds: tight clips perform best. Go longer only when the setup truly needs it.")
+    system = _RERANK_PROMPT.format(aim=aim, min_len=int(rr.min_clip_seconds), max_len=int(rr.max_clip_seconds),
+                                   strictness=_STRICTNESS.get(sensitivity, _STRICTNESS["normal"]))
     batches = [todo[k:k + rr.batch_size] for k in range(0, len(todo), rr.batch_size)]
 
     def run(batch: list[tuple[int, dict[str, Any], str]]) -> list[tuple[int, str, dict[str, Any]]]:
@@ -791,8 +812,11 @@ def _snap(t: float, words: list[dict[str, Any]], word_starts: list[float], kind:
 
 # --------------------------------------------------------------------------- combine
 
-def _signature(dc: DetectConfig, chat_present: bool, transcript_id: Any) -> dict[str, Any]:
+def _signature(dc: DetectConfig, chat_present: bool, transcript_id: Any,
+               sensitivity: str = "normal") -> dict[str, Any]:
     d = dc.model_dump(mode="json")
+    if sensitivity != "normal":  # (normal leaves the signature as it was, so old results stay valid)
+        d["sensitivity"] = sensitivity
     d["llm"] = {k: d["llm"][k] for k in ("enabled", "model", "window_seconds", "stride_seconds", "min_words")}
     d["prompt_version"] = PROMPT_VERSION
     d["rerank_version"] = RERANK_VERSION
@@ -801,7 +825,28 @@ def _signature(dc: DetectConfig, chat_present: bool, transcript_id: Any) -> dict
     return d
 
 
+def _apply_length(dc: DetectConfig) -> DetectConfig:
+    """Turn detect.clip_seconds into the window around each peak (same before/after ratio) and the
+    reranker's length limits (+/-15%), with enough transcript shown for it to pick from."""
+    L = dc.clip_seconds
+    if not L:
+        return dc
+    total = dc.pre_seconds + dc.post_seconds or 35.0
+    pre, post = L * dc.pre_seconds / total, L * dc.post_seconds / total
+    rr = dc.rerank.model_copy(update={
+        "min_clip_seconds": max(5.0, round(L * 0.85, 1)),
+        "max_clip_seconds": max(10.0, round(L * 1.15, 1)),
+        "context_before_seconds": max(dc.rerank.context_before_seconds, pre + 0.3 * L + 5),
+        "context_after_seconds": max(dc.rerank.context_after_seconds, post + 0.3 * L + 5),
+    })
+    return dc.model_copy(update={"pre_seconds": pre, "post_seconds": post, "rerank": rr})
+
+
 def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = None) -> DetectResult:
+    from .config import tuned
+
+    cfg = tuned(cfg)  # sensitivity: more candidates, lower floors, a more inclusive reranker
+    sensitivity = cfg.sensitivity
     dc = cfg.detect.model_copy(update={"top_n": top}) if top else cfg.detect
     p = _paths(cfg, video_id)
     if not p.video.exists():
@@ -811,7 +856,7 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
         raise DetectError(f"No transcript at {p.transcript}. Run `clipper transcribe {video_id}` first.")
     meta = read_json(p.meta) if p.meta.exists() else {}
 
-    sig = _signature(dc, p.chat.exists(), transcript.get("created_at") if transcript else None)
+    sig = _signature(dc, p.chat.exists(), transcript.get("created_at") if transcript else None, sensitivity)
     if p.out.exists() and not force:
         try:
             existing = read_json(p.out)
@@ -820,6 +865,11 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
                 return DetectResult(video_id, p.out, existing["moments"], skipped=True)
         except (OSError, ValueError):
             pass
+    dc = _apply_length(dc)
+    if dc.clip_seconds:
+        log.info("Target clip length: %.0f s", dc.clip_seconds)
+    if sensitivity != "normal":
+        log.info("Sensitivity %s: up to %d moments, min score %.1f.", sensitivity, dc.top_n, dc.min_score)
 
     duration = media_duration(p.video) or (transcript or {}).get("duration") or meta.get("duration")
     if not duration:
@@ -950,7 +1000,8 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
         loud_t = np.where(e_z >= dc.energy_spike_z)[0]
         loud = [(int(t), float(energy_above_db[t])) for t in loud_t]
         try:
-            verdicts = _rerank(candidates, words, chat, loud, dc, meta, p.cache / "rerank_cache.json", duration)
+            verdicts = _rerank(candidates, words, chat, loud, dc, meta, p.cache / "rerank_cache.json", duration,
+                               sensitivity)
         except DetectError as e:
             log.warning("Rerank skipped (%s); using signal scores only.", e)
             verdicts = {}
@@ -994,6 +1045,8 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
             end = min(duration, _snap(end, words, word_starts, "end", 2.5))
             if end - start < 5:
                 start, end = c["start"], c["end"]
+            elif dc.clip_seconds and abs((end - start) - dc.clip_seconds) > 0.15 * dc.clip_seconds:
+                start, end = c["start"], c["end"]  # the pause snap would miss the asked-for length
         peak = min(max(c["peak"], start), end)
         a, b = bisect.bisect_left(word_starts, start), bisect.bisect_left(word_starts, end)
         moments.append({
@@ -1027,7 +1080,7 @@ def detect(video_id: str, cfg: Settings, force: bool = False, top: int | None = 
     log.info("Wrote %s (%d moments)", p.out, len(moments))
     if len(moments) < dc.top_n:
         log.warning("Only %d moment(s) scored at least detect.min_score=%.1f (best: %.1f). "
-                    "Lower min_score in config.yaml to include weaker moments.",
+                    "For more clips, use --sensitivity high (or max), or lower min_score in config.yaml.",
                     len(moments), dc.min_score, max((c["score"] for c in candidates), default=0.0))
     return DetectResult(video_id, p.out, moments)
 

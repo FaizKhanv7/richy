@@ -24,9 +24,14 @@ Session folder data/live/<session_id>/:
     session.json   what was recorded, when, with which settings
 
 Times: everything is in "session seconds" since the session started. Segment and audio times come
-from ffmpeg's media clock plus the session time at which each recorder run started; chat times
-come from the wall clock. With --speed (replaying a local file) the session clock runs faster
-so all three stay aligned.
+from ffmpeg's media clock, anchored to the session clock when each recorder run starts and
+re-anchored whenever the two drift apart (the stream stalled, or the PC slept); chat times come
+from the wall clock. With --speed (replaying a local file) the session clock runs faster so all
+three stay aligned.
+
+Triggers: a chat spike, an audio spike, chat asking for a clip ("clip it" from several people),
+or you (the dashboard's Clip now button, or pressing C in the terminal). How easily the first
+three fire is set by `sensitivity` (config.yaml / --sensitivity).
 """
 
 from __future__ import annotations
@@ -55,7 +60,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from .config import LiveChatConfig, LiveEnergyConfig, Settings
+from .config import LiveChatConfig, LiveEnergyConfig, Settings, describe_sensitivity, tuned
 from .utils import (
     RichyError,
     detach_children,
@@ -168,56 +173,116 @@ class EnergyMonitor:
             self.latest = stats
             return dict(stats) if rising else None
 
+    def reset(self) -> None:
+        with self.lock:
+            self.hist.clear()
+            self.prev_spike = False
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             return dict(self.latest)
 
 
+# Bots and !commands aren't the audience reacting; they only add noise to the rate.
+_BOTS = frozenset({
+    "streamelements", "nightbot", "moobot", "fossabot", "streamlabs", "wizebot", "sery_bot", "soundalerts",
+    "botrixoficial", "kofistreambot", "pokemoncommunitygame", "blerp", "creatisbot", "tangiabot", "own3d",
+    "commanderroot", "streamstickers", "buttsbot", "supibot", "lolrankbot", "deepbot", "coebot", "phantombot",
+})
+
+
+def is_bot(user: str, message: str) -> bool:
+    return message.lstrip().startswith("!") or user.lower() in _BOTS
+
+
 class ChatMonitor:
-    """Messages per second over a short window vs. the rate over a longer baseline window."""
+    """Chat activity over a short window vs. the same over a longer baseline window.
+
+    Activity is reaction-weighted: a laughing emote, "???", "W" or "clip it" counts more than
+    ordinary chatter (detect._reaction_weight), so a big chat that is always busy still spikes
+    when everyone starts reacting at once. Separately, `clip_requests` different chatters asking
+    for a clip within `clip_request_seconds` is a trigger of its own."""
 
     def __init__(self, cfg: LiveChatConfig) -> None:
+        from .detect import _CLIP_RE, _reaction_weight
+
+        self._weight = lambda m: _reaction_weight(m, cfg.reaction_boost)
+        self._clip_re = _CLIP_RE
         self.cfg = cfg
-        self.times: deque[float] = deque()
+        self.times: deque[tuple[float, float]] = deque()  # (t, weight)
+        self.requests: deque[tuple[float, str]] = deque()  # (t, user) asking for a clip
         self.lock = threading.Lock()
-        self.first: float | None = None  # session time chat started flowing
+        self.first: float | None = None  # session time chat started flowing (or was reset)
         self.total = 0
         self.prev_spike = False
+        self.prev_request = False
         self.latest: dict[str, Any] = {}
 
-    def add(self, t: float) -> None:
+    def add(self, t: float, user: str = "", message: str = "") -> bool:
+        """Count one message. False if it was ignored (bot / command)."""
+        c = self.cfg
+        if c.ignore_bots and is_bot(user, message):
+            return False
+        w = self._weight(message) if message else 1.0
         with self.lock:
             if self.first is None:
                 self.first = t
-            self.times.append(t)
+            self.times.append((t, w))
             self.total += 1
+            if c.clip_requests and message and self._clip_re.search(message):
+                self.requests.append((t, user.lower()))
+        return True
 
     def mark_connected(self, t: float) -> None:
         with self.lock:
             if self.first is None:
                 self.first = t
 
-    def update(self, now: float) -> dict[str, Any] | None:
-        """Recompute stats at `now`. Returns the stats on the rising edge of a spike."""
+    def reset(self, t: float) -> None:
+        """Forget the history (after a reconnect or a clock jump): the old baseline no longer
+        describes the chat, and comparing against a gap would make anything look like a spike."""
+        with self.lock:
+            self.times.clear()
+            self.requests.clear()
+            self.first = t
+            self.prev_spike = self.prev_request = False
+
+    def update(self, now: float) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Recompute stats at `now`. Returns (spike stats, clip-request stats), each only on the
+        rising edge."""
         c = self.cfg
         with self.lock:
             horizon = now - c.window_seconds - c.baseline_seconds
-            while self.times and self.times[0] < horizon:
+            while self.times and self.times[0][0] < horizon:
                 self.times.popleft()
-            recent = sum(1 for t in self.times if t >= now - c.window_seconds)
-            older = len(self.times) - recent
-            rate = recent / c.window_seconds
-            span = 0.0 if self.first is None else min(c.baseline_seconds, now - c.window_seconds - self.first)
-            base = older / span if span > 0 else 0.0
-            ratio = rate / max(base, 0.05)
+            while self.requests and self.requests[0][0] < now - c.clip_request_seconds:
+                self.requests.popleft()
+            cut = now - c.window_seconds
+            recent = [w for t, w in self.times if t >= cut]
+            older_w = sum(w for t, w in self.times if t < cut)
+            rate = len(recent) / c.window_seconds
+            hype = sum(recent) / c.window_seconds
+            span = 0.0 if self.first is None else min(c.baseline_seconds, cut - self.first)
+            base_hype = older_w / span if span > 0 else 0.0
+            base_rate = sum(1 for t, _ in self.times if t < cut) / span if span > 0 else 0.0
+            ratio = hype / max(base_hype, 0.05)
             ready = span >= min(c.baseline_seconds, 60.0)
             spike = c.enabled and ready and rate >= c.min_rate and ratio >= c.spike_ratio
-            stats = {"t": round(now, 1), "rate": round(rate, 2), "base_rate": round(base, 2),
-                     "ratio": round(ratio, 2), "spike": spike}
+            stats = {"t": round(now, 1), "rate": round(rate, 2), "base_rate": round(base_rate, 2),
+                     "hype": round(hype, 2), "base_hype": round(base_hype, 2), "ratio": round(ratio, 2),
+                     "spike": spike}
+            users = {u for _, u in self.requests}
+            asking = bool(c.enabled and c.clip_requests and len(users) >= c.clip_requests)
+            if users:
+                stats["clip_requests"] = len(users)
             rising = spike and not self.prev_spike
-            self.prev_spike = spike
+            rising_req = asking and not self.prev_request
+            self.prev_spike, self.prev_request = spike, asking
             self.latest = stats
-            return dict(stats) if rising else None
+            req = None
+            if rising_req:
+                req = dict(stats, requests=len(users), first_request=round(self.requests[0][0], 1))
+            return (dict(stats) if rising else None), req
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -232,6 +297,8 @@ class Segment:
     run: int
     start: float  # session seconds
     end: float
+    media_start: float = 0.0  # seconds in the recorder run's media timeline
+    media_end: float = 0.0
 
 
 class Buffer:
@@ -295,6 +362,9 @@ class Recorder(threading.Thread):
         self.procs: list[subprocess.Popen] = []
         self.current: tuple[int, Path] | None = None  # (run, csv path) being written
         self.run_offset: dict[int, float] = {}  # run -> session time of its media time 0
+        # run -> [(media time, session time)]: re-anchored whenever data arrives much later (or
+        # earlier) than the clock says it should, e.g. after the PC slept or the stream stalled.
+        self.anchors: dict[int, list[tuple[float, float]]] = {}
         self.last_data = 0.0  # session time of the last audio received
         self.online = False
         self.ff_stdin: Any = None
@@ -328,6 +398,26 @@ class Recorder(threading.Thread):
                         self.s.last_recorder_error or "ended", delay)
             self.s.stop.wait(delay)
             delay = min(delay * 2, lc.retry_max_seconds)
+
+    def to_session(self, run: int, media: float) -> float:
+        anchors = self.anchors.get(run) or [(0.0, self.run_offset.get(run, 0.0))]
+        am, s = anchors[0]
+        for m_, s_ in anchors:
+            if m_ <= media:
+                am, s = m_, s_
+        return s + (media - am)
+
+    def to_media(self, run: int, t: float) -> float:
+        anchors = self.anchors.get(run) or [(0.0, self.run_offset.get(run, 0.0))]
+        k = 0
+        for i, (_, s_) in enumerate(anchors):
+            if s_ <= t:
+                k = i
+        am, s = anchors[k]
+        m = am + (t - s)
+        if k + 1 < len(anchors):  # inside a gap: nothing was recorded then; snap to where it resumed
+            m = min(m, anchors[k + 1][0])
+        return max(0.0, m)
 
     def stop_processes(self) -> None:
         """Ask the current run to finish: ffmpeg flushes the last segment on EOF / 'q'."""
@@ -400,6 +490,7 @@ class Recorder(threading.Thread):
         per_sec = PCM_RATE * 2
         buf = b""
         seconds = 0
+        drift_limit = 10.0 * max(1.0, self.s.clock.speed)
         try:
             while True:
                 chunk = ff.stdout.read(per_sec)
@@ -407,6 +498,7 @@ class Recorder(threading.Thread):
                     break
                 if run not in self.run_offset:
                     self.run_offset[run] = self.s.clock.now() - len(chunk) / per_sec
+                    self.anchors[run] = [(0.0, self.run_offset[run])]
                     self.current = (run, csv)
                     self.online = True
                     log.info("Recording (run %d). Segments: %s", run, csv.parent)
@@ -415,7 +507,13 @@ class Recorder(threading.Thread):
                     a = np.frombuffer(buf[:per_sec], dtype="<i2").astype(np.float32) / 32768.0
                     buf = buf[per_sec:]
                     db = max(20 * math.log10(max(float(np.sqrt((a * a).mean())), 1e-6)), -90.0)
-                    t = self.run_offset[run] + seconds
+                    t = self.to_session(run, seconds)
+                    now = self.s.clock.now()
+                    if abs(now - 1 - t) > drift_limit:
+                        log.warning("Recording clock was %+.0fs off (the stream stalled or the PC slept); re-synced.",
+                                    now - 1 - t)
+                        self.anchors[run].append((float(seconds), now - 1))
+                        t = now - 1
                     seconds += 1
                     self.last_data = self.s.clock.now()
                     self.s.on_audio_second(t, db)
@@ -442,7 +540,8 @@ class Recorder(threading.Thread):
         return float(seconds)
 
 
-def read_new_segments(csv: Path, seen: int, run: int, offset: float, seg_dir: Path) -> tuple[list[Segment], int]:
+def read_new_segments(csv: Path, seen: int, run: int, to_session: Callable[[float], float],
+                      seg_dir: Path) -> tuple[list[Segment], int]:
     """Parse lines of ffmpeg's live segment list that we haven't seen yet."""
     try:
         lines = csv.read_text(encoding="utf-8").splitlines()
@@ -457,7 +556,7 @@ def read_new_segments(csv: Path, seen: int, run: int, offset: float, seg_dir: Pa
             name, a, b = parts[0], float(parts[1]), float(parts[2])
         except ValueError:
             break
-        out.append(Segment(seg_dir / name, run, offset + a, offset + b))
+        out.append(Segment(seg_dir / name, run, to_session(a), to_session(b), a, b))
         seen += 1
     return out, seen
 
@@ -469,6 +568,16 @@ class ChatThread(threading.Thread):
         super().__init__(name=name, daemon=True)
         self.s = session
         self.connected = False
+        self.connections = 0
+
+    def on_connected(self) -> None:
+        now = self.s.clock.now()
+        if self.connections:  # messages were missed while disconnected: start the baseline over
+            self.s.chat.reset(now)
+            log.info("%s: reconnected; chat baseline restarts (no chat triggers for a minute).", self.name)
+        else:
+            self.s.chat.mark_connected(now)
+        self.connections += 1
 
     def backoff_loop(self, connect_once: Callable[[], None]) -> None:
         lc = self.s.cfg.live
@@ -534,7 +643,7 @@ class TwitchChat(ChatThread):
             self.s.on_chat(prefix.lstrip(":").split("!")[0], msg, self.s.clock.now())
         elif " JOIN " in line and not self.connected:
             self.connected = True
-            self.s.chat.mark_connected(self.s.clock.now())
+            self.on_connected()
             log.info("Chat: connected to #%s (anonymous, read-only)", self.channel)
         elif " RECONNECT" in line:
             raise ConnectionError("Twitch asked us to reconnect")
@@ -574,7 +683,7 @@ class YouTubeChat(ChatThread):
         chat = pytchat.create(video_id=vid, interruptable=False)
         log.info("Chat: connected to YouTube live chat for %s", vid)
         self.connected = True
-        self.s.chat.mark_connected(self.s.clock.now())
+        self.on_connected()
         try:
             while not self.s.stop.is_set() and chat.is_alive():
                 items = chat.get().items
@@ -644,6 +753,10 @@ def _score(kinds: list[str], stats: dict[str, Any], cfg: Settings) -> float:
         parts.append(e["z"] / lc.energy.spike_z)
     if "chat" in kinds and c.get("ratio") is not None:
         parts.append(c["ratio"] / lc.chat.spike_ratio)
+    if "clip-it" in kinds:
+        parts.append(1.0 + 0.25 * max(0, int(c.get("requests") or c.get("clip_requests") or 0) - lc.chat.clip_requests))
+    if "manual" in kinds:
+        return 10.0
     base = 5 * max(parts) if parts else 5.0
     return round(min(10.0, base + (1.5 if len(parts) > 1 else 0.0)), 1)
 
@@ -651,8 +764,12 @@ def _score(kinds: list[str], stats: dict[str, Any], cfg: Settings) -> float:
 def _reason(kinds: list[str], stats: dict[str, Any]) -> str:
     out = []
     c, e = stats.get("chat") or {}, stats.get("energy") or {}
+    if "manual" in kinds:
+        out.append("clipped by hand")
+    if "clip-it" in kinds and c:
+        out.append(f"{c.get('requests') or c.get('clip_requests') or 'several'} chatters asked for a clip")
     if "chat" in kinds and c:
-        out.append(f"chat {c.get('rate', 0):.1f} msg/s ({c.get('ratio', 0):.1f}x usual {c.get('base_rate', 0):.1f})")
+        out.append(f"chat {c.get('rate', 0):.1f} msg/s, reactions {c.get('ratio', 0):.1f}x usual")
     if "audio" in kinds and e:
         out.append(f"audio spike +{e.get('jump_db', 0):.1f} dB (z {e.get('z', 0):.1f})")
     return "; ".join(out) or "spike"
@@ -713,7 +830,7 @@ class Worker(threading.Thread):
         return path
 
     def _process(self, job: Job) -> None:
-        from .config import load_config, with_style
+        from .config import load_config, with_edit, with_style
         from .render import render
 
         job.state = "processing"
@@ -722,7 +839,8 @@ class Worker(threading.Thread):
         tpath = self._transcribe(job, out)
         t1 = time.monotonic()
         cfg = load_config(self.s.cfg.source) if self.s.cfg.source else self.s.cfg  # pick up render tweaks
-        cfg = with_style(cfg, self.s.cfg.render.style)  # ...but keep the style the session started with
+        # ...but keep the style and edit mode the session started with
+        cfg = with_edit(with_style(cfg, self.s.cfg.render.style), self.s.cfg.render.edit)
         res = render(self.s.session_id, cfg, force=True, workers=1, moments=[job.moment],
                      video=job.source, transcript_path=tpath, out_dir=self.s.cfg.paths.live_clips_dir)
         t2 = time.monotonic()
@@ -754,6 +872,8 @@ class LiveSession:
         self.file_lock = threading.Lock()
         self.last_recorder_error: str | None = None
 
+        self.warmup_until = cfg.live.warmup_seconds
+        self.last_tick: float | None = None
         self.energy = EnergyMonitor(cfg.live.energy)
         self.chat = ChatMonitor(cfg.live.chat)
         self.buffer = Buffer(cfg.live.buffer_minutes * 60)
@@ -784,7 +904,7 @@ class LiveSession:
             self.energy_events.put(rising)
 
     def on_chat(self, user: str, message: str, t: float) -> None:
-        self.chat.add(t)
+        self.chat.add(t, user, message)
         self.chat_messages += 1
         _jsonl(self.dir / "chat.jsonl", {"t": round(t, 2), "user": user, "message": message}, self.file_lock)
 
@@ -812,14 +932,25 @@ class LiveSession:
 
         last_status = self.clock.now()
         # The dashboard asks a background session to stop by creating this file (console
-        # signals don't reach a process that has no console window).
+        # signals don't reach a process that has no console window), and to clip by creating
+        # the other one.
         stop_file = Path(os.environ["RICHY_STOP_FILE"]) if os.environ.get("RICHY_STOP_FILE") else None
+        clip_file = Path(os.environ["RICHY_CLIP_FILE"]) if os.environ.get("RICHY_CLIP_FILE") else None
+        keys = _keyboard()
+        if keys:
+            log.info("Press [bold]C[/] to clip the last %.0f seconds yourself.",
+                     self.cfg.live.pre_seconds, extra={"markup": True})
         try:
             while not self.stop.is_set():
                 self.stop.wait(1.0 / max(1.0, self.clock.speed))
                 if stop_file is not None and stop_file.exists():
                     self.request_stop("stop requested from the dashboard")
                     break
+                if clip_file is not None and clip_file.exists():
+                    clip_file.unlink(missing_ok=True)
+                    self.manual_clip("dashboard")
+                if keys and keys():
+                    self.manual_clip("keyboard")
                 self._tick()
                 if self.clock.now() - last_status >= self.cfg.live.status_interval_seconds * self.clock.speed:
                     self._status()
@@ -828,11 +959,26 @@ class LiveSession:
             self.request_stop("Ctrl+C")
         self._shutdown()
 
+    def manual_clip(self, source: str) -> None:
+        """Clip what just happened (you saw it ~3 s ago), skipping cooldown, warmup and the queue cap."""
+        now = self.clock.now()
+        log.info("Clip requested (%s).", source)
+        self._trigger("manual", now - 3.0, self.chat.snapshot() if self.chat_thread else None,
+                      self.energy.snapshot())
+
     def _tick(self) -> None:
         now = self.clock.now()
+        if self.last_tick is not None and now - self.last_tick > 15 * max(1.0, self.clock.speed):
+            # The process was frozen (PC asleep / suspended): the baselines describe a stream
+            # from minutes ago, and the gap would make anything look like a spike.
+            log.warning("No activity for %.0fs (did the PC sleep?). Restarting the baselines.", now - self.last_tick)
+            self.chat.reset(now)
+            self.energy.reset()
+            self.warmup_until = now + self.cfg.live.warmup_seconds
+        self.last_tick = now
         self._poll_segments()
 
-        chat_edge = self.chat.update(now) if self.chat_thread else None
+        chat_edge, request_edge = self.chat.update(now) if self.chat_thread else (None, None)
         energy_snap, chat_snap = self.energy.snapshot(), self.chat.snapshot() if self.chat_thread else None
         if energy_snap or chat_snap:
             _jsonl(self.dir / "signals.jsonl", {"t": round(now, 1), "audio": energy_snap, "chat": chat_snap},
@@ -840,6 +986,9 @@ class LiveSession:
 
         if chat_edge:
             self._trigger("chat", chat_edge["t"] - self.cfg.live.chat.delay_seconds, chat_edge, energy_snap)
+        if request_edge:  # people type "clip it" after the moment, like any other reaction
+            self._trigger("clip-it", request_edge["first_request"] - self.cfg.live.chat.delay_seconds,
+                          request_edge, energy_snap)
         while not self.energy_events.empty():
             ev = self.energy_events.get_nowait()
             self._trigger("audio", ev["t"], chat_snap, ev)
@@ -848,9 +997,10 @@ class LiveSession:
         self.buffer.prune()
 
     def _poll_segments(self) -> None:
-        for run, offset in list(self.recorder.run_offset.items()):
+        for run in list(self.recorder.run_offset):
             csv = self.dir / "segments" / f"r{run:03d}.csv"
-            new, self.csv_seen[run] = read_new_segments(csv, self.csv_seen.get(run, 0), run, offset,
+            new, self.csv_seen[run] = read_new_segments(csv, self.csv_seen.get(run, 0), run,
+                                                         lambda m, r=run: self.recorder.to_session(r, m),
                                                          self.dir / "segments")
             for seg in new:
                 self.buffer.add(seg)
@@ -863,20 +1013,27 @@ class LiveSession:
         record: dict[str, Any] = {"wall": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                   "t": round(now, 1), "signal": kind, "peak": round(peak, 1), **stats}
 
+        manual = kind == "manual"
         recent = next((j for j in reversed(self.jobs) if abs(j.peak - peak) <= lc.pre_seconds), None)
-        if now < lc.warmup_seconds:
+        if now < self.warmup_until and not manual:
             record["action"] = "ignored_warmup"
-        elif recent is not None and kind not in recent.kinds and recent.state == "waiting":
-            recent.kinds.append(kind)  # second signal confirming the same moment
+        elif recent is not None and recent.state == "waiting" and (kind not in recent.kinds or manual):
+            if kind not in recent.kinds:
+                recent.kinds.append(kind)  # another signal confirming the same moment
             recent.stats.update({k: v for k, v in stats.items() if v})
             record["action"] = f"merged_into_clip_{recent.n}"
-        elif self.last_clip_peak is not None and peak - self.last_clip_peak < lc.cooldown_seconds:
+        elif (not manual and self.last_clip_peak is not None
+              and abs(peak - self.last_clip_peak) < lc.cooldown_seconds):
             record["action"] = "cooldown"
-            record["cooldown_left"] = round(lc.cooldown_seconds - (peak - self.last_clip_peak), 1)
-        elif sum(j.state in ("waiting", "queued") for j in self.jobs) >= lc.max_queue:
+            record["cooldown_left"] = round(lc.cooldown_seconds - abs(peak - self.last_clip_peak), 1)
+        elif not manual and sum(j.state in ("waiting", "queued") for j in self.jobs) >= lc.max_queue:
             record["action"] = "dropped_queue_full"
         else:
-            job = Job(self.next_n, peak, peak - lc.pre_seconds, peak + lc.post_seconds, [kind], stats, now)
+            pre, post = lc.pre_seconds, lc.post_seconds
+            if self.cfg.render.edit == "advanced":  # the edit needs room to find its story
+                adv = self.cfg.render.advanced
+                pre, post = max(pre, adv.window_before_seconds), max(post, adv.window_after_seconds)
+            job = Job(self.next_n, peak, peak - pre, peak + post, [kind], stats, now)
             self.next_n += 1
             self.jobs.append(job)
             self.last_clip_peak = peak
@@ -885,9 +1042,10 @@ class LiveSession:
 
         _jsonl(self.dir / "triggers.jsonl", record, self.file_lock)
         c, e = chat or {}, energy or {}
-        log.info("Trigger [%s] at %s -> %s | chat %.1f/s (%.1fx base %.1f) | audio %.1f dB (%+.1f dB, z %.1f)",
-                kind, _hms(peak), record["action"], c.get("rate", 0), c.get("ratio", 0), c.get("base_rate", 0),
-                e.get("db_2s", e.get("db", 0)) or 0, e.get("jump_db", 0) or 0, e.get("z", 0) or 0)
+        log.info("Trigger [%s] at %s -> %s | chat %.1f/s (reactions %.1fx usual)%s | audio %.1f dB (%+.1f dB, z %.1f)",
+                 kind, _hms(peak), record["action"], c.get("rate", 0), c.get("ratio", 0),
+                 f", {c['clip_requests']} asking for a clip" if c.get("clip_requests") else "",
+                 e.get("db_2s", e.get("db", 0)) or 0, e.get("jump_db", 0) or 0, e.get("z", 0) or 0)
 
     def _advance_jobs(self, now: float, final: bool) -> None:
         covered = self.buffer.covered_until()
@@ -928,15 +1086,17 @@ class LiveSession:
             for s in segs:
                 with open(s.path, "rb") as f:
                     shutil.copyfileobj(f, dst)
-        base = segs[0].start
-        start = max(job.start, segs[0].start) - base
-        end = min(job.end, segs[-1].end) - base
+        run, base = segs[0].run, segs[0].media_start
+        total = segs[-1].media_end - base
+        to_media = self.recorder.to_media
+        start = min(max(to_media(run, job.start) - base, 0.0), total)
+        end = min(max(to_media(run, job.end) - base, 0.0), total)
         if end - start < 5:
             raise LiveError(f"only {end - start:.1f}s of video available around that moment")
         job.source = src
         job.moment = {
             "rank": job.n, "start": round(start, 3), "end": round(end, 3),
-            "peak": round(min(max(job.peak - base, start), end), 3),
+            "peak": round(min(max(to_media(run, job.peak) - base, start), end), 3),
             "score": _score(job.kinds, job.stats, self.cfg),
             "category": "+".join(job.kinds),
             "reason": _reason(job.kinds, job.stats),
@@ -993,6 +1153,47 @@ class LiveSession:
         })
 
 
+def _keyboard() -> Callable[[], bool] | None:
+    """On a Windows console: a function that says whether C was pressed since the last call."""
+    if os.name != "nt" or not sys.stdin or not sys.stdin.isatty():
+        return None
+    try:
+        import msvcrt
+    except ImportError:
+        return None
+
+    def pressed() -> bool:
+        hit = False
+        while msvcrt.kbhit():
+            hit |= msvcrt.getwch().lower() == "c"
+        return hit
+
+    return pressed
+
+
+class _KeepAwake:
+    """Ask Windows not to sleep while a live session records (screen may still turn off).
+    Closing a laptop lid can still put it to sleep, depending on its power settings."""
+
+    def __enter__(self) -> "_KeepAwake":
+        self.ok = False
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+                self.ok = bool(ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED))
+            except (AttributeError, OSError):
+                pass
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.ok:
+            import ctypes
+
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+
+
 def _hms(t: float) -> str:
     t = max(0, int(t))
     return f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}"
@@ -1005,11 +1206,16 @@ def run_live(url: str, cfg: Settings, speed: float = 1.0, dry_run: bool = False,
         raise LiveError("--speed only works when replaying a local file.")
     if target.kind == "other":
         log.warning("Not a Twitch/YouTube URL; trying streamlink anyway (no chat).")
+    cfg = tuned(cfg)  # sensitivity: scale the thresholds once, here
+    log.info("Live triggers: %s", describe_sensitivity(cfg))
+    if cfg.render.edit == "advanced":
+        log.info("Advanced edits: each clip looks %.0f s back for its story.", cfg.render.advanced.window_before_seconds)
     session = LiveSession(target, cfg, speed=speed, dry_run=dry_run, use_chat=use_chat)
     if hasattr(signal, "SIGBREAK"):
         # The dashboard's Stop button sends Ctrl+Break; treat it exactly like Ctrl+C.
         def _on_break(_sig: int, _frame: Any) -> None:
             raise KeyboardInterrupt
         signal.signal(signal.SIGBREAK, _on_break)
-    session.run()
+    with _KeepAwake():
+        session.run()
     return session

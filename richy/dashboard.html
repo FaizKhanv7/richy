@@ -42,6 +42,8 @@
   .restyle { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
   .restyle select { flex: 1; padding: 5px 6px; font-size: 12px; }
   .chip.style { background: var(--accent); color: #fff; }
+  .chip.edit { background: #7c3aed; color: #fff; }
+  .restyle select + select { flex: 0 0 auto; }
   #new label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
   #new .range { flex: 1 1 100%; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
                 color: var(--muted); font-size: 13px; }
@@ -139,11 +141,24 @@
   <form id="new">
     <input type="url" id="url" placeholder="Paste a YouTube / Twitch link…" required>
     <label>Top <input type="number" id="top" min="1" max="50" value="10"></label>
+    <label title="Target length of each clip, in seconds. Empty = picked per clip (15-55 s)">Length
+      <input type="number" id="length" min="5" max="180" step="1" placeholder="auto"> s</label>
     <label>Style <select id="style" title="How the clips are laid out">
       <option value="">from config.yaml</option>
       <option value="default">Default</option>
       <option value="gameplay">Clip + gameplay</option>
       <option value="facecam">Facecam + gameplay</option>
+    </select></label>
+    <label>Sensitivity <select id="sensitivity" title="How easily a moment counts as clip-worthy. Normal: the best moments only. High: 2-3x more clips. Max: every reaction and first impression (launch streams).">
+      <option value="">from config.yaml</option>
+      <option value="normal">Normal</option>
+      <option value="high">High (more)</option>
+      <option value="max">Max (everything)</option>
+    </select></label>
+    <label>Edit <select id="edit" title="Simple: one continuous clip. Advanced: stitched beats, mood music, facecam/gameplay switches, hook title">
+      <option value="">from config.yaml</option>
+      <option value="simple">Simple</option>
+      <option value="advanced">Advanced</option>
     </select></label>
     <button type="submit" class="primary" data-kind="run">Make clips (VOD)</button>
     <button type="submit" data-kind="live">Go live</button>
@@ -169,17 +184,20 @@
       <div class="overlay">Regenerating…</div>
     </div>
     <div class="body">
-      <div class="top"><span class="score"></span><span class="chip live">LIVE</span><span class="chip cat"></span><span class="chip rank"></span><span class="chip trimmed">trimmed</span><span class="chip style"></span></div>
+      <div class="top"><span class="score"></span><span class="chip live">LIVE</span><span class="chip cat"></span><span class="chip rank"></span><span class="chip trimmed">trimmed</span><span class="chip style"></span><span class="chip edit"></span></div>
       <div class="title"></div>
       <div class="meta"></div>
       <div class="reason"></div>
       <div class="error"></div>
       <div class="buttons"></div>
       <div class="buttons second"></div>
-      <label class="restyle">Re-render as <select>
+      <label class="restyle">Re-render as <select class="sel-style">
         <option value="default">Default</option>
         <option value="gameplay">Clip + gameplay</option>
         <option value="facecam">Facecam + gameplay</option>
+      </select><select class="sel-edit" title="Simple: one continuous clip. Advanced: stitched beats, music, framing switches, title">
+        <option value="simple">Simple</option>
+        <option value="advanced">Advanced</option>
       </select></label>
     </div>
   </div>
@@ -269,9 +287,11 @@ function makeCard(c) {
                       : action === "download" ? download(c.name) : act(c.name, action);
       el.appendChild(b);
     }
-  const sel = card.querySelector(".restyle select");
-  if (view === "review") sel.onchange = () => act(c.name, "regenerate", { style: sel.value });
-  else card.querySelector(".restyle").remove();
+  const sel = card.querySelector(".restyle .sel-style"), sel2 = card.querySelector(".restyle .sel-edit");
+  if (view === "review") {
+    sel.onchange = () => act(c.name, "regenerate", { style: sel.value, edit: sel2.value });
+    sel2.onchange = () => act(c.name, "regenerate", { style: sel.value, edit: sel2.value });
+  } else card.querySelector(".restyle").remove();
   // Insert in order without moving existing cards (moving a <video> would stop playback).
   const after = [...grid.children].find(el => el.dataset.key > card.dataset.key);
   grid.insertBefore(card, after || null);
@@ -291,8 +311,12 @@ function update(card, c) {
   const sc = card.querySelector(".chip.style");
   sc.textContent = c.style !== c.style_used ? `${c.style} → ${c.style_used} (no cam found)` : STYLE_NAMES[c.style] || "";
   sc.style.display = c.style && (c.style !== "default" || c.style !== c.style_used) ? "" : "none";
-  const sel = card.querySelector(".restyle select");
+  const sel = card.querySelector(".restyle .sel-style"), sel2 = card.querySelector(".restyle .sel-edit");
   if (sel && document.activeElement !== sel) sel.value = c.style || "default";
+  if (sel2 && document.activeElement !== sel2) sel2.value = c.edit || "simple";
+  const ec = card.querySelector(".chip.edit");
+  ec.textContent = c.edit === "advanced" ? (c.beats ? `advanced · ${c.beats} beats` : "advanced") : "";
+  ec.style.display = c.edit === "advanced" ? "" : "none";
   card.querySelector(".meta").textContent = `${c.video_id} · ${fmt(c.start)}–${fmt(c.end)}`;
   card.querySelector(".reason").textContent = c.reason || "";
   const busy = c.job === "rendering" || c.job === "trimming";
@@ -362,6 +386,16 @@ function renderJobs(list) {
     const btn = document.createElement("button");
     btn.textContent = !running ? "Dismiss" : j.status === "stopping" ? "Force stop" : "Stop";
     btn.onclick = () => jobAction(j.id, running ? "stop" : "dismiss");
+    if (j.kind === "live" && j.status === "running") {
+      const clip = document.createElement("button");
+      clip.textContent = "Clip now"; clip.className = "primary";
+      clip.title = "Clip what just happened (the last ~30 s), no matter what chat is doing";
+      clip.onclick = async () => {
+        try { await post(`/api/jobs/${j.id}/clip`); toast("Clipping the last moments. It shows up here when it's rendered."); }
+        catch (e) { toast(e.message); }
+      };
+      head.append(clip);
+    }
     head.append(btn);
     const last = document.createElement("pre"); last.textContent = j.last || "starting…";
     const det = document.createElement("details"); det.dataset.id = j.id; det.open = open.has(j.id);
@@ -571,20 +605,34 @@ document.getElementById("new").onsubmit = async ev => {
   const url = document.getElementById("url").value;
   const top = parseInt(document.getElementById("top").value) || null;
   const style = document.getElementById("style").value || null;
-  try { localStorage.setItem("richy-style", style || ""); } catch (e) {}
+  const sensitivity = document.getElementById("sensitivity").value || null;
+  const edit = document.getElementById("edit").value || null;
+  const lengthEl = document.getElementById("length");
+  const length = parseFloat(lengthEl.value) || null;
+  if (length != null && (length < 5 || length > 180)) { toast("Clip length must be between 5 and 180 seconds."); return; }
+  try {
+    localStorage.setItem("richy-style", style || ""); localStorage.setItem("richy-length", lengthEl.value);
+    localStorage.setItem("richy-sensitivity", sensitivity || ""); localStorage.setItem("richy-edit", edit || "");
+  } catch (e) {}
   const start = document.getElementById("from").value.trim(), end = document.getElementById("to").value.trim();
   if (kind === "clip" && (!start || !end)) { toast("Fill in From and To (e.g. 1:23:45 and 1:24:20)."); return; }
   try {
-    await post("/api/jobs", kind === "clip" ? { url, kind, start, end, style } : { url, kind, top, style });
+    await post("/api/jobs", kind === "clip" ? { url, kind, start, end, style, edit }
+                                            : { url, kind, top, style, length, sensitivity, edit });
     if (kind !== "clip") document.getElementById("url").value = "";  // keep it: you may clip more parts
-    toast(kind === "live" ? "Recording started. Clips will appear as spikes happen."
+    toast(kind === "live" ? "Recording started. Clips appear as moments happen; use Clip now for anything it misses."
           : kind === "clip" ? `Clipping ${start}–${end}. It shows up here when it's ready.`
           : "Started. Clips appear when it's done.");
   } catch (e) { toast(e.message); }
   refresh();
 };
 
-try { document.getElementById("style").value = localStorage.getItem("richy-style") || ""; } catch (e) {}
+try {
+  document.getElementById("style").value = localStorage.getItem("richy-style") || "";
+  document.getElementById("length").value = localStorage.getItem("richy-length") || "";
+  document.getElementById("sensitivity").value = localStorage.getItem("richy-sensitivity") || "";
+  document.getElementById("edit").value = localStorage.getItem("richy-edit") || "";
+} catch (e) {}
 refresh();
 </script>
 </body>

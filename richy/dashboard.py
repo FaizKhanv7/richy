@@ -11,6 +11,7 @@ data/originals/ so trims can be redone or undone); Download saves the clip throu
 
 A box at the top starts `clipper run <url>` or `clipper live <url>` in the background, so you
 don't need a second terminal; their output is kept in data/jobs/<id>.log and shown on the page.
+A running live job has a Clip now button (clips the last ~30 s, like pressing C in its terminal).
 
 The page polls every 10 s (faster while something is running), so new clips appear on their own.
 Binds to 127.0.0.1 by default: there's no auth, so don't expose it to a network.
@@ -35,7 +36,7 @@ from typing import Any, Optional
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
-from .config import STYLES, Settings, load_config, with_style
+from .config import EDITS, SENSITIVITIES, STYLES, Settings, load_config, with_edit, with_style
 from .trim import original_path
 from .utils import RichyError, console, read_json, replace_with_retry, write_json_atomic
 
@@ -69,6 +70,11 @@ def _clip_style(meta: dict[str, Any], default: str = "default") -> str:
     """The style a clip was rendered in (what was asked for; a facecam clip without a cam fell back)."""
     style = ((meta.get("signature") or {}).get("render") or {}).get("style")
     return style if style in STYLES else default
+
+
+def _clip_edit(meta: dict[str, Any]) -> str:
+    edit = ((meta.get("signature") or {}).get("render") or {}).get("edit")
+    return edit if edit in EDITS else "simple"
 
 
 def _tail(path: Path, n: int = 14) -> list[str]:
@@ -143,6 +149,8 @@ def create_app(cfg: Settings) -> FastAPI:
             "can_regenerate": "moment" in meta,
             "style": _clip_style(meta),
             "style_used": (meta.get("style") or {}).get("style") or _clip_style(meta),
+            "edit": _clip_edit(meta),
+            "beats": len(((meta.get("style") or {}).get("edit") or {}).get("beats") or []) or None,
             "title": m.get("title"),
             "trim": trim.get("keep") if has_orig else None,
             "orig_url": f"/media/{view}/{mp4.name}?orig=1&v={mtime}" if has_orig else None,
@@ -290,9 +298,12 @@ def create_app(cfg: Settings) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/clips/{name}/regenerate")
-    def regenerate(name: str, style: Optional[str] = Body(None, embed=True)) -> dict[str, Any]:
+    def regenerate(name: str, style: Optional[str] = Body(None, embed=True),
+                   edit: Optional[str] = Body(None, embed=True)) -> dict[str, Any]:
         if style is not None and style not in STYLES:
             raise HTTPException(400, f"style must be one of: {', '.join(STYLES)}")
+        if edit is not None and edit not in EDITS:
+            raise HTTPException(400, f"edit must be one of: {', '.join(EDITS)}")
         path = clip_file(name, "review")
         side = path.with_suffix(".json")
         try:
@@ -310,6 +321,7 @@ def create_app(cfg: Settings) -> FastAPI:
                 fresh = load_config(cfg.source) if cfg.source else cfg  # pick up config.yaml edits
                 # Keep the style the clip was made in, unless the page asked for another one.
                 fresh = with_style(fresh, style or _clip_style(meta, fresh.render.style))
+                fresh = with_edit(fresh, edit or _clip_edit(meta))
                 from .render import render  # imported lazily: keeps dashboard startup fast
 
                 # The sidecar says where the clip came from (data/raw for VODs, the saved
@@ -367,8 +379,15 @@ def create_app(cfg: Settings) -> FastAPI:
     @app.post("/api/jobs")
     def start_job(url: str = Body(...), kind: str = Body("run"), top: Optional[int] = Body(None),
                   start: Optional[str] = Body(None), end: Optional[str] = Body(None),
-                  style: Optional[str] = Body(None)) -> dict[str, Any]:
+                  style: Optional[str] = Body(None), length: Optional[float] = Body(None),
+                  sensitivity: Optional[str] = Body(None), edit: Optional[str] = Body(None)) -> dict[str, Any]:
         url = url.strip()
+        if sensitivity is not None and sensitivity not in SENSITIVITIES:
+            raise HTTPException(400, f"sensitivity must be one of: {', '.join(SENSITIVITIES)}")
+        if edit is not None and edit not in EDITS:
+            raise HTTPException(400, f"edit must be one of: {', '.join(EDITS)}")
+        if length is not None and not 5 <= length <= 180:
+            raise HTTPException(400, "Clip length must be between 5 and 180 seconds.")
         if style is not None and style not in STYLES:
             raise HTTPException(400, f"style must be one of: {', '.join(STYLES)}")
         if not URL_RE.fullmatch(url):
@@ -398,9 +417,16 @@ def create_app(cfg: Settings) -> FastAPI:
             cmd += ["--top", str(int(top))]
         if style:
             cmd += ["--style", style]
+        if length and kind in ("run", "live"):  # an exact-range clip has its own length
+            cmd += ["--length", f"{float(length):g}"]
+        if sensitivity and kind in ("run", "live"):
+            cmd += ["--sensitivity", sensitivity]
+        if edit:
+            cmd += ["--edit", edit]
         log_path = jobs_dir / f"{job_id}.log"
         env = {**os.environ, "COLUMNS": "140", "PYTHONUNBUFFERED": "1",
-               "RICHY_STOP_FILE": str(log_path.with_suffix(".stop"))}
+               "RICHY_STOP_FILE": str(log_path.with_suffix(".stop")),
+               "RICHY_CLIP_FILE": str(log_path.with_suffix(".clip"))}
         flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
         with open(log_path, "wb") as logf:
             proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -417,6 +443,17 @@ def create_app(cfg: Settings) -> FastAPI:
             raise HTTPException(404, "No such job")
         _stop(job, force=job.stopping or job.kind != "live")
         return {"ok": True, "status": job.status()}
+
+    @app.post("/api/jobs/{job_id}/clip")
+    def clip_now(job_id: str) -> dict[str, Any]:
+        """Live job: clip what just happened (the session picks the file up within a second)."""
+        job = jobs.get(job_id)
+        if not job or job.kind != "live":
+            raise HTTPException(404, "No such live job")
+        if job.proc.poll() is not None or job.stopping:
+            raise HTTPException(409, "That session isn't recording anymore.")
+        job.log_path.with_suffix(".clip").write_text(str(time.time()))
+        return {"ok": True}
 
     @app.post("/api/jobs/{job_id}/dismiss")
     def dismiss_job(job_id: str) -> dict[str, Any]:

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 from .utils import RichyError
 
@@ -40,6 +40,10 @@ class PathsConfig(_Section):
     @property
     def gameplay_dir(self) -> Path:
         return self.assets_dir / "gameplay"
+
+    @property
+    def music_dir(self) -> Path:
+        return self.assets_dir / "music"
 
     @property
     def raw_dir(self) -> Path:
@@ -185,6 +189,11 @@ class RerankConfig(_Section):
 
 class DetectConfig(_Section):
     top_n: int = Field(15, ge=1)
+    clip_seconds: Optional[float] = Field(
+        None, ge=5, le=180,
+        description="Target clip length (overridden by --length / the dashboard). Clips land within about "
+                    "+/-15% of it so they can start and end on a pause. null = let the reranker pick (15-55 s)",
+    )
     pre_seconds: float = Field(25.0, ge=0, description="Clip start = peak - pre_seconds")
     post_seconds: float = Field(10.0, ge=0, description="Clip end = peak + post_seconds")
     min_score: float = Field(2.0, ge=0, le=10, description="Drop moments whose combined score (0-10) is below this")
@@ -332,6 +341,55 @@ class EmojiConfig(_Section):
     triggers: dict[str, EmojiTrigger] = Field(default_factory=_default_emoji_triggers)
 
 
+class SfxTrigger(_Section):
+    words: list[str] = Field(default_factory=list, description="Words/phrases that always trigger the sound")
+    emphatic_words: list[str] = Field(
+        default_factory=list,
+        description="Common words that only trigger when stressed (! ? . CAPS, repeated, or before a pause)",
+    )
+    file: Optional[str] = Field(
+        None, description="Sound file in assets/sfx; null = assets/sfx/<name>.wav/.mp3/..., else the built-in sound"
+    )
+    volume: float = Field(1.0, ge=0, le=4, description="Relative to render.sfx.volume")
+    color: Optional[str] = Field(None, description="'#RRGGBB' tint flashed over the video with the sound; null = none")
+
+
+def _default_sfx_triggers() -> dict[str, "SfxTrigger"]:
+    t = {
+        "correct": (["facts", "exactly", "correct", "thats right", "that's right", "you're right", "youre right",
+                     "for real", "hundred percent", "on god", "deadass", "true that", "nailed it", "bingo",
+                     "yes sir", "big facts"],
+                    ["yes", "true", "right", "real", "fr", "yep", "yup", "definitely"]),
+        "wrong": (["wrong", "incorrect", "thats cap", "that's cap", "no way bro", "denied", "nope", "nah bro",
+                   "absolutely not", "hell no", "not true"],
+                  ["no", "nah", "false", "cap", "fail", "failed", "never"]),
+        "boom": (["oh my god", "oh my gosh", "what the", "wtf", "no way", "bro what", "wait what", "are you serious",
+                  "holy", "insane", "are you kidding", "what the hell", "what the heck"],
+                 ["what", "bro", "dude", "omg", "wow", "whoa", "huh"]),
+        "cash": (["money", "cash", "dollars", "million", "billion", "bucks", "bands", "rich", "paid", "expensive",
+                  "racks", "get paid", "thousand dollars"], []),
+        "airhorn": (["lets go", "let's go", "lets goo", "lets gooo", "we won", "clutch", "goated", "victory",
+                     "winner", "w rizz", "sheesh", "ez"],
+                    ["w", "gg", "goat", "dub"]),
+    }
+    colors = {"correct": "#00E05A", "cash": "#00E05A", "wrong": "#FF1E1E", "boom": "#FF1E1E", "airhorn": "#FFC400"}
+    return {k: SfxTrigger(words=w, emphatic_words=e, color=colors.get(k)) for k, (w, e) in t.items()}
+
+
+class SfxConfig(_Section):
+    """Sound effects on trigger words, mixed in like the emoji pop-ups (see richy/sfx.py)."""
+
+    enabled: bool = True
+    volume: float = Field(0.35, ge=0, le=4, description="Sound effect level next to the (normalized) voice")
+    max_per_clip: int = Field(4, ge=0, le=20)
+    min_gap_seconds: float = Field(4.0, ge=0, description="Minimum time between two sound effects")
+    offset_seconds: float = Field(0.0, ge=-1, le=1, description="Shift every sound (negative = earlier)")
+    flash: bool = Field(True, description="Flash each sound's `color` over the video when it plays")
+    flash_opacity: float = Field(0.35, ge=0.05, le=1, description="Strength of the tint at its peak")
+    flash_seconds: float = Field(0.6, ge=0.15, le=3, description="How long a flash lasts (quick in, hold, fade out)")
+    triggers: dict[str, SfxTrigger] = Field(default_factory=_default_sfx_triggers)
+
+
 class EffectsConfig(_Section):
     punch_zoom: float = Field(0.12, ge=0, le=1, description="Extra zoom at the peak (0 = off)")
     punch_in_seconds: float = Field(0.10, gt=0)
@@ -344,6 +402,49 @@ class EffectsConfig(_Section):
     sfx_volume: float = Field(0.7, ge=0, le=4)
 
 
+MOODS: tuple[str, ...] = ("calm", "funny", "hype", "rage", "tense", "wholesome")
+
+
+class MusicConfig(_Section):
+    """Background music per beat, by mood: assets/music/<mood>/*.mp3 (funny, hype, rage, tense,
+    wholesome, calm). Use music you have the rights to (YouTube Audio Library, Epidemic, ...)."""
+
+    enabled: bool = True
+    volume: float = Field(0.22, ge=0, le=2, description="Music level next to the (normalized) voice")
+    duck: bool = Field(True, description="Turn the music down while someone is talking")
+    builtin: bool = Field(
+        True, description="No files for a mood? Use a simple synthesized stand-in loop (false = no music then)")
+    calm: bool = Field(False, description="Also put music under 'calm' beats (default: silence = contrast)")
+    fade_seconds: float = Field(0.25, ge=0, le=3, description="Fade in/out at every music change")
+
+
+class AdvancedEditConfig(_Section):
+    """render.edit: advanced -- an editor-style cut instead of one continuous clip. An LLM (the
+    detect.llm model) reads the transcript, chat and loudness around the moment and plans 2-6
+    beats (setup -> escalation -> payoff -> reaction), optionally opening on a flash-forward of
+    the payoff. Each beat gets a mood (music) and a framing (facecam / gameplay / split)."""
+
+    window_before_seconds: float = Field(75.0, ge=10, le=300, description="How far before the peak the edit may reach")
+    window_after_seconds: float = Field(25.0, ge=5, le=120, description="...and after it")
+    min_seconds: float = Field(20.0, ge=5, le=120, description="Shortest finished edit")
+    max_seconds: float = Field(50.0, ge=10, le=180, description="Longest finished edit")
+    max_beats: int = Field(6, ge=1, le=12, description="Most pieces stitched together")
+    cold_open: bool = Field(True, description="Allow opening on 1-3 s of the payoff, then rewinding to the setup")
+    tighten_pauses: bool = Field(True, description="Cut silences longer than max_pause_seconds (jump cuts)")
+    max_pause_seconds: float = Field(0.8, ge=0.3, le=5)
+    switch_layouts: bool = Field(
+        True, description="Switch framing per beat: facecam full-screen for reactions/crashouts, gameplay for action, "
+                          "split for the rest (needs a facecam; without one, reactions get a zoom instead)")
+    cam_zoom: float = Field(1.12, ge=1, le=2, description="Extra zoom on the full-screen facecam")
+    crashout_hits: bool = Field(True, description="Boom + red flash + zoom punch where a rage beat starts")
+    title: bool = Field(True, description="Hook title box at the top (written by the LLM)")
+    title_seconds: float = Field(0.0, ge=0, description="How long the title stays up; 0 = the whole clip")
+    title_y: float = Field(0.1, gt=0, lt=1, description="Vertical center of the title box")
+    title_font_size: int = Field(60, ge=20, le=200)
+    title_max_chars: int = Field(22, ge=8, le=60, description="Wrap the title onto a new line after about this many characters")
+    music: MusicConfig = Field(default_factory=MusicConfig)
+
+
 class RenderConfig(_Section):
     width: int = Field(1080, ge=144)
     height: int = Field(1920, ge=256)
@@ -352,12 +453,17 @@ class RenderConfig(_Section):
         "default", description="default (layout below) | gameplay (clip over random gameplay) | facecam (cam over gameplay)"
     )
     layout: Literal["stacked", "crop"] = Field("stacked", description="Layout of the default style")
+    edit: Literal["simple", "advanced"] = Field(
+        "simple", description="simple = one continuous clip | advanced = stitched beats, mood music, framing "
+                              "switches, hook title (override per run: --edit, or the dashboard)")
+    advanced: AdvancedEditConfig = Field(default_factory=AdvancedEditConfig)
     stacked: StackedLayout = Field(default_factory=StackedLayout)
     crop: CropLayout = Field(default_factory=CropLayout)
     gameplay: GameplayStyle = Field(default_factory=GameplayStyle)
     facecam: FacecamStyle = Field(default_factory=FacecamStyle)
     subtitles: SubtitleConfig = Field(default_factory=SubtitleConfig)
     emoji: EmojiConfig = Field(default_factory=EmojiConfig)
+    sfx: SfxConfig = Field(default_factory=SfxConfig)
     effects: EffectsConfig = Field(default_factory=EffectsConfig)
     crf: int = Field(20, ge=0, le=51)
     preset: str = "veryfast"
@@ -385,6 +491,16 @@ class LiveChatConfig(_Section):
     spike_ratio: float = Field(3.0, gt=1, description="Spike when the rate is this many times the baseline")
     min_rate: float = Field(1.0, ge=0, description="...and at least this many msgs/s (keeps tiny chats quiet)")
     delay_seconds: float = Field(4.0, ge=0, description="Chat reacts after the moment; peak = spike time minus this")
+    reaction_boost: float = Field(
+        2.0, ge=0,
+        description="Reaction messages (KEKW, LUL, LMAO, ???, W, 💀...) count 1 + this; 'clip it' 1 + 2x this. "
+                    "A big chat that is always busy still spikes when it switches to reacting. 0 = count every message once",
+    )
+    clip_requests: int = Field(
+        3, ge=0, description="This many different chatters asking for a clip ('clip it', 'clip that', 'CLIPPED') "
+                             "within clip_request_seconds triggers a clip by itself; 0 = off")
+    clip_request_seconds: float = Field(20.0, ge=5)
+    ignore_bots: bool = Field(True, description="Don't count !commands and bots (StreamElements, Nightbot, ...)")
 
 
 class LiveConfig(_Section):
@@ -409,8 +525,34 @@ class LiveConfig(_Section):
     status_interval_seconds: float = Field(60.0, ge=5)
 
 
+Sensitivity = Literal["normal", "high", "max"]
+SENSITIVITIES: tuple[str, ...] = ("normal", "high", "max")
+
+# How each level scales the thresholds in config.yaml (so your own tuning carries over).
+#   ratio  spike ratios (live chat):     1 + (ratio - 1) x f      3.0x -> 2.1x (high) -> 1.6x (max)
+#   z      z-score / dB thresholds:      x f
+#   rate   minimum chat rate:            x f
+#   time   cooldown between live clips:  x f
+#   count  top_n / live queue:           x f
+#   score  detect.min_score:             x f
+_SENS = {
+    "high": dict(ratio=0.55, z=0.75, db=0.7, rate=0.5, time=0.5, count=2.0, score=0.5, clip_req=-1),
+    "max": dict(ratio=0.3, z=0.6, db=0.5, rate=0.25, time=0.25, count=3.0, score=0.0, clip_req=-1),
+}
+
+
+Edit = Literal["simple", "advanced"]
+EDITS: tuple[str, ...] = ("simple", "advanced")
+
+
 class Settings(_Section):
     log_level: str = "INFO"
+    sensitivity: Sensitivity = Field(
+        "normal",
+        description="How easily a moment counts as clip-worthy. normal = only clear spikes (the best moments); "
+                    "high = about 2-3x as many clips; max = anything chat or the streamer reacts to "
+                    "(launch streams, first impressions). Override per run: --sensitivity / the dashboard.",
+    )
     paths: PathsConfig = Field(default_factory=PathsConfig)
     ingest: IngestConfig = Field(default_factory=IngestConfig)
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
@@ -421,6 +563,7 @@ class Settings(_Section):
 
     # Where this config came from (None = defaults). Not a YAML field.
     source: Optional[Path] = Field(None, exclude=True)
+    _tuned: bool = PrivateAttr(False)  # sensitivity already applied (see tuned())
 
 
 def with_style(cfg: Settings, style: str | None) -> Settings:
@@ -433,6 +576,87 @@ def with_style(cfg: Settings, style: str | None) -> Settings:
     out.render.style = style  # type: ignore[assignment]
     out.source = cfg.source
     return out
+
+
+def with_length(cfg: Settings, seconds: float | None) -> Settings:
+    """A copy of `cfg` aiming for clips of `seconds` (None = unchanged): detection, and live mode's
+    window (keeping its before/after-the-peak ratio)."""
+    if not seconds:
+        return cfg
+    if not 5 <= seconds <= 180:
+        raise RichyError("Clip length must be between 5 and 180 seconds")
+    out = cfg.model_copy(deep=True)
+    out.source = cfg.source
+    out.detect.clip_seconds = float(seconds)
+    lc = out.live
+    total = lc.pre_seconds + lc.post_seconds or 1.0
+    lc.pre_seconds, lc.post_seconds = seconds * lc.pre_seconds / total, seconds * lc.post_seconds / total
+    return out
+
+
+def with_sensitivity(cfg: Settings, level: str | None) -> Settings:
+    """A copy of `cfg` at sensitivity `level` (None = unchanged). The thresholds are scaled where
+    they're used (tuned()), so this only records the choice."""
+    if not level or level == cfg.sensitivity:
+        return cfg
+    if level not in SENSITIVITIES:
+        raise RichyError(f"Unknown sensitivity {level!r}; choose one of: {', '.join(SENSITIVITIES)}")
+    if cfg._tuned:
+        raise RichyError("with_sensitivity() must be applied before tuned()")
+    out = cfg.model_copy(deep=True)
+    out.sensitivity = level  # type: ignore[assignment]
+    out.source = cfg.source
+    return out
+
+
+def with_edit(cfg: Settings, edit: str | None) -> Settings:
+    """A copy of `cfg` with render.edit = `edit` (None = unchanged)."""
+    if not edit or edit == cfg.render.edit:
+        return cfg
+    if edit not in EDITS:
+        raise RichyError(f"Unknown edit mode {edit!r}; choose one of: {', '.join(EDITS)}")
+    out = cfg.model_copy(deep=True)
+    out.render.edit = edit  # type: ignore[assignment]
+    out.source = cfg.source
+    return out
+
+
+def tuned(cfg: Settings) -> Settings:
+    """The thresholds actually used: config.yaml's values scaled by `sensitivity`. Idempotent."""
+    if cfg._tuned or cfg.sensitivity == "normal":
+        return cfg
+    f = _SENS[cfg.sensitivity]
+    out = cfg.model_copy(deep=True)
+    out.source = cfg.source
+    out._tuned = True
+
+    lc = out.live
+    ch, en = lc.chat, lc.energy
+    ch.spike_ratio = max(1.2, 1 + (ch.spike_ratio - 1) * f["ratio"])
+    ch.min_rate *= f["rate"]
+    if ch.clip_requests:
+        ch.clip_requests = max(2, ch.clip_requests + f["clip_req"])
+    en.spike_z = max(1.2, en.spike_z * f["z"])
+    en.min_jump_db *= f["db"]
+    lc.cooldown_seconds = max(20.0, lc.cooldown_seconds * f["time"])
+    lc.max_queue = max(lc.max_queue, int(round(lc.max_queue * f["count"] * 2)))
+
+    dc = out.detect
+    dc.top_n = int(round(dc.top_n * f["count"]))
+    dc.min_score *= f["score"]
+    dc.energy_spike_z = max(1.0, dc.energy_spike_z * f["z"])
+    dc.chat_spike_z = max(1.0, dc.chat_spike_z * f["z"])
+    return out
+
+
+def describe_sensitivity(cfg: Settings) -> str:
+    """One line with the live thresholds in effect (for the log)."""
+    t = tuned(cfg)
+    lc = t.live
+    return (f"sensitivity {cfg.sensitivity}: chat spike {lc.chat.spike_ratio:.1f}x usual "
+            f"(min {lc.chat.min_rate:.2f} msg/s), audio z {lc.energy.spike_z:.1f} / +{lc.energy.min_jump_db:.1f} dB, "
+            f"{lc.chat.clip_requests or 'no'} 'clip it' requests, cooldown {lc.cooldown_seconds:.0f}s, "
+            f"queue {lc.max_queue}")
 
 
 def load_config(path: Path | None = None) -> Settings:

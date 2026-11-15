@@ -15,7 +15,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
-from .config import STYLES, Settings, load_config, with_style
+from .config import EDITS, SENSITIVITIES, STYLES, Settings, load_config, with_edit, with_length, with_sensitivity, with_style
 from .utils import RichyError, console, get_env, setup_logging
 
 app = typer.Typer(
@@ -52,12 +52,28 @@ def main(
     ctx.obj = cfg
 
 
-def _cfg(ctx: typer.Context, style: str | None = None) -> Settings:
-    return _guard(lambda: with_style(ctx.obj, style))
+def _cfg(ctx: typer.Context, style: str | None = None, length: float | None = None,
+         sensitivity: str | None = None, edit: str | None = None) -> Settings:
+    return _guard(lambda: with_edit(with_sensitivity(with_length(with_style(ctx.obj, style), length), sensitivity), edit))
+
+
+LengthOpt = Annotated[Optional[float], typer.Option(
+    "--length", "-l", min=5, max=180,
+    help="Target clip length in seconds, e.g. 20 or 60 (default: detect.clip_seconds; unset = 15-55 s, picked per clip)")]
 
 
 StyleOpt = Annotated[Optional[str], typer.Option(
     "--style", "-s", help=f"Output style: {' | '.join(STYLES)} (default: render.style in config.yaml)")]
+
+SensOpt = Annotated[Optional[str], typer.Option(
+    "--sensitivity", "-S",
+    help=f"How easily a moment counts: {' | '.join(SENSITIVITIES)}. normal = best moments only; high = 2-3x more "
+         "clips; max = every reaction, first impressions (launch streams). Default: sensitivity in config.yaml")]
+
+EditOpt = Annotated[Optional[str], typer.Option(
+    "--edit", "-e",
+    help=f"{' | '.join(EDITS)}. advanced = stitched beats, mood music, facecam/gameplay switches, hook title "
+         "(default: render.edit in config.yaml)")]
 
 
 @app.command()
@@ -126,11 +142,14 @@ def detect(
     video_id: Annotated[str, typer.Argument(help="Id from data/raw/<video_id>.mp4")],
     top: Annotated[Optional[int], typer.Option("--top", "-n", min=1, help="How many moments to keep")] = None,
     force: Annotated[bool, typer.Option("--force", "-f", help="Recompute even if up to date")] = False,
+    length: LengthOpt = None,
+    sensitivity: SensOpt = None,
 ) -> None:
     """Rank highlight moments -> data/transcripts/<video_id>_moments.json."""
     from .detect import detect as do_detect
 
-    res = _guard(lambda: do_detect(video_id, _cfg(ctx), force=force, top=top))
+    cfg = _cfg(ctx, length=length, sensitivity=sensitivity)
+    res = _guard(lambda: do_detect(video_id, cfg, force=force, top=top))
     console.print(_moments_table(res.moments))
     console.print(f"[green]OK[/] {res.moments_path}")
     console.print(f"Next: [bold]clipper render {video_id}[/]")
@@ -143,11 +162,12 @@ def render(
     workers: Annotated[Optional[int], typer.Option("--workers", "-w", min=1, help="Clips in parallel")] = None,
     force: Annotated[bool, typer.Option("--force", "-f", help="Re-render clips that are up to date")] = False,
     style: StyleOpt = None,
+    edit: EditOpt = None,
 ) -> None:
     """Render every moment to data/clips/<video_id>_<n>.mp4."""
     from .render import render as do_render
 
-    cfg = _cfg(ctx, style)
+    cfg = _cfg(ctx, style, edit=edit)
     clips = _guard(lambda: do_render(video_id, cfg, force=force, workers=workers))
     console.print(_clips_table(clips))
     if any(c.status == "failed" for c in clips):
@@ -162,11 +182,14 @@ def run(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Stop after detection and print the moments")] = False,
     force: Annotated[bool, typer.Option("--force", "-f", help="Redo every stage")] = False,
     style: StyleOpt = None,
+    length: LengthOpt = None,
+    sensitivity: SensOpt = None,
+    edit: EditOpt = None,
 ) -> None:
     """ingest -> transcribe -> detect -> render, skipping stages that are already done."""
     from .pipeline import run as do_run
 
-    cfg = _cfg(ctx, style)
+    cfg = _cfg(ctx, style, length, sensitivity, edit)
     res = _guard(lambda: do_run(url, cfg, force=force, top=top, dry_run=dry_run))
     console.print()
     if dry_run:
@@ -189,11 +212,12 @@ def clip(
     end: Annotated[str, typer.Argument(help="End time: 1:24:20, 84:20 or seconds")],
     title: Annotated[Optional[str], typer.Option("--title", "-t", help="Optional title shown in the dashboard")] = None,
     style: StyleOpt = None,
+    edit: EditOpt = None,
 ) -> None:
     """Clip an exact time range (downloads only that part if needed), with captions."""
     from .manual import make_clip
 
-    cfg = _cfg(ctx, style)
+    cfg = _cfg(ctx, style, edit=edit)
     res = _guard(lambda: make_clip(source, start, end, cfg, title=title))
     console.print(f"[green]OK[/] {res.path}")
 
@@ -207,11 +231,16 @@ def live(
     speed: Annotated[float, typer.Option("--speed", min=0.25, max=16,
                                          help="Replay speed for a local file (tuning thresholds)")] = 1.0,
     style: StyleOpt = None,
+    length: LengthOpt = None,
+    sensitivity: SensOpt = None,
+    edit: EditOpt = None,
 ) -> None:
-    """Record a live stream and clip chat/audio spikes as they happen -> data/clips/live/."""
+    """Record a live stream and clip chat/audio spikes as they happen -> data/clips/live/.
+
+    Press C in this window to clip what just happened yourself."""
     from .live import run_live
 
-    cfg = _cfg(ctx, style)
+    cfg = _cfg(ctx, style, length, sensitivity, edit)
     _guard(lambda: run_live(url, cfg, speed=speed, dry_run=dry_run, use_chat=not no_chat))
 
 

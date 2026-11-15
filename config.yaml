@@ -3,6 +3,14 @@
 
 log_level: INFO
 
+# How easily a moment counts as clip-worthy (override per run: --sensitivity, or the dashboard).
+#   normal  only clear spikes: the best moments
+#   high    ~2-3x as many clips (chat spike 2.1x instead of 3x, half the cooldown, ...)
+#   max     every reaction, first impressions, reveals: launch streams (~1 clip a minute live)
+# It scales the thresholds below (live.chat / live.energy / cooldown / detect.min_score / top_n),
+# so your own tuning carries over.
+sensitivity: normal
+
 paths:
   data_dir: data            # relative to this file
   assets_dir: assets        # sfx/ (whoosh) and fonts/ (extra .ttf/.otf for subtitles)
@@ -51,6 +59,7 @@ captions:                   # engine that transcribes each clip for its burned-i
 
 detect:
   top_n: 15                 # overridden by --top
+  clip_seconds: null         # target clip length (--length / dashboard); null = 15-55 s picked per clip
   pre_seconds: 25           # clip start = peak - pre_seconds
   post_seconds: 10          # clip end   = peak + post_seconds
   min_score: 2.0            # 0-10; weaker moments are dropped even if fewer than top_n remain
@@ -96,6 +105,33 @@ render:
   fps: 30
   style: default            # default | gameplay | facecam  (override per run: --style, or the dashboard)
   layout: stacked           # layout of the default style: stacked | crop
+  edit: simple              # simple = one continuous clip | advanced = an editor-style cut (below)
+                            # (override per run: --edit advanced, or the dashboard)
+  advanced:                 # edit: advanced -- the LLM (detect.llm) plans 2-6 beats: setup -> build ->
+                            # payoff -> reaction, maybe opening on a flash-forward of the payoff
+    window_before_seconds: 75   # how far before the peak the story may start (live clips record this much)
+    window_after_seconds: 25
+    min_seconds: 20         # finished edit length
+    max_seconds: 50
+    max_beats: 6
+    cold_open: true         # allow opening on 1-3 s of the payoff, then rewinding
+    tighten_pauses: true    # jump cuts: drop speech pauses longer than max_pause_seconds
+    max_pause_seconds: 0.8
+    switch_layouts: true    # per beat: facecam full screen (reactions) / gameplay / split
+    cam_zoom: 1.12
+    crashout_hits: true     # boom + red flash + zoom where a rage beat starts
+    title: true             # hook title box at the top, written by the LLM
+    title_seconds: 0        # 0 = whole clip
+    title_y: 0.1
+    title_font_size: 60
+    title_max_chars: 22
+    music:                  # per beat, by mood: drop tracks into assets/music/<mood>/ (funny, hype, rage,
+      enabled: true         # tense, wholesome, calm). Use music you have the rights to.
+      volume: 0.22
+      duck: true            # quieter while someone talks
+      builtin: true         # no files for a mood -> a simple synthesized stand-in loop
+      calm: false           # music under calm beats too (default: silence, so the drop hits)
+      fade_seconds: 0.25
   stacked:
     fg_region: 0.6667       # max height the footage may take (fraction of the frame)
     fg_center: 0.5          # vertical center of the footage: 0.5 = middle of the frame
@@ -154,6 +190,28 @@ render:
     #   triggers:
     #     laugh: {emoji: "😂", words: [lol, lmao, haha, funny]}
     # To use your own image for a set, drop assets/emoji/<name>.png (e.g. assets/emoji/laugh.png).
+  sfx:                      # sound effects on trigger words (like the emoji, but for your ears)
+    enabled: true
+    volume: 0.35            # next to the normalized voice; 0.5 = louder, 0.2 = subtle
+    max_per_clip: 4
+    min_gap_seconds: 4.0
+    offset_seconds: 0.0     # shift all sounds (negative = earlier)
+    flash: true             # tint the video in the sound's color while it plays
+    flash_opacity: 0.35     # how strong the tint gets
+    flash_seconds: 0.6      # snaps in, holds briefly, fades out
+    # Built-in sets (richy/config.py) -> sound:
+    #   correct  "facts", "exactly", "that's right", stressed "yes"/"true"   -> ding        + green flash
+    #   wrong    "wrong", "nope", "that's cap", stressed "no"/"nah"          -> buzzer      + red flash
+    #   boom     "oh my god", "no way", "what the", stressed "what?"/"bro?"  -> deep boom   + red flash
+    #   cash     "money", "million", "bucks", "rich"                         -> cha-ching   + green flash
+    #   airhorn  "let's go", "clutch", "we won", stressed "W"/"gg"           -> air horn    + gold flash
+    # The built-in sounds are synthesized stand-ins. Use your own by dropping a file named after
+    # the set into assets/sfx/ (e.g. assets/sfx/wrong.mp3, assets/sfx/boom.wav).
+    # Adding `triggers:` here REPLACES the built-in list. Example:
+    #   triggers:
+    #     bruh: {words: ["bruh"], file: bruh.mp3}
+    #     wrong: {words: [wrong, nope], emphatic_words: ["no"], volume: 1.2, color: "#FF0000"}
+    #     (color: null = no flash for that set)
   effects:
     punch_zoom: 0.12        # 0 disables
     punch_in_seconds: 0.10
@@ -195,6 +253,10 @@ live:                       # clipper live <url>
     spike_ratio: 3.0        # spike = 3x the usual rate...
     min_rate: 1.0           # ...and at least 1 msg/s
     delay_seconds: 4        # chat reacts late: peak = spike time - 4 s
+    reaction_boost: 2.0     # KEKW/LUL/LMAO/???/W/💀 count 3x, "clip it" 5x: a busy chat still spikes when it reacts
+    clip_requests: 3        # this many different chatters typing "clip it"/"clip that" within 20 s = a clip (0 = off)
+    clip_request_seconds: 20
+    ignore_bots: true       # don't count !commands, StreamElements, Nightbot, ...
   retry_initial_seconds: 5  # reconnect backoff: 5, 10, 20, ... up to retry_max
   retry_max_seconds: 120
   end_after_offline_minutes: 20   # 0 = keep waiting forever
